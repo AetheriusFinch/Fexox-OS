@@ -945,7 +945,7 @@ int vfs_init(void) {
     kmem_set(g_fds,        0, sizeof(g_fds));
     g_fs_count    = 0;
     g_mount_count = 0;
-    DBG_MSG("VFS", "vfs_init ok");
+    DBG_MSG("VFS", "vfs_init ok [unlink-debug v1]");
     return VFS_OK;
 }
 
@@ -1611,7 +1611,7 @@ int vfs_mknod2(const char *path, uint32_t mode, uint64_t rdev) {
 static int unlink_in(const char *path, int rmdir) {
     const vfs_cred_t *cr = vfs_cred(); int err; char last[VFS_MAX_NAME + 1];
     vfs_node_t *parent = vfs_walk(path, true, true, last, cr, &err);
-    if (!parent) return err;
+    if (!parent) { dbg_puts("[VFS] unlink: parent walk failed for "); dbg_puts(path); DBG_RC("VFS", "walk err", err); return err; }
     int r;
     const vfs_node_xops_t *x = nx(parent);
     if (x && x->unlink2) r = x->unlink2(parent, last, cr, rmdir);
@@ -1623,6 +1623,7 @@ static int unlink_in(const char *path, int rmdir) {
             r = (rmdir && !isdir) ? VFS_ERR_NOTDIR : (!rmdir && isdir) ? VFS_ERR_ISDIR : parent->ops->unlink(parent, last);
         }
     } else r = VFS_ERR_UNSUP;
+    if (r) { dbg_puts("[VFS] unlink "); dbg_puts(path); DBG_RC("VFS", "vfs rc", r); }
     node_put(parent);
     return r;
 }
@@ -1666,7 +1667,7 @@ int vfs_rename2(const char *oldp, const char *newp, uint32_t flags) {
     if (flags & ~1u) return VFS_ERR_INVAL;
     const vfs_cred_t *cr = vfs_cred(); int err; char on[VFS_MAX_NAME + 1], nn[VFS_MAX_NAME + 1];
     if (vfs_find_mount(oldp) != vfs_find_mount(newp)) return VFS_ERR_XDEV;
-    vfs_node_t *od = vfs_walk(oldp, true, true, on, cr, &err); if (!od) return err;
+    vfs_node_t *od = vfs_walk(oldp, true, true, on, cr, &err); if (!od) { dbg_puts("[VFS] rename: walk(old) failed "); DBG_RC("VFS", "walk err", err); return err; }
     vfs_node_t *nd = vfs_walk(newp, true, true, nn, cr, &err); if (!nd) { node_put(od); return err; }
     const vfs_node_xops_t *x = nx(od);
     int r;
@@ -1676,6 +1677,7 @@ int vfs_rename2(const char *oldp, const char *newp, uint32_t flags) {
         if (flags & 1u) { vfs_node_t *e = nd->ops->lookup ? nd->ops->lookup(nd, nn) : NULL; if (e) { node_put(e); r = VFS_ERR_EXIST; } }
         if (!r) r = x->rename(od, on, nd, nn, cr);
     }
+    if (r) { dbg_puts("[VFS] rename "); dbg_puts(oldp); dbg_puts(" -> "); dbg_puts(newp); DBG_RC("VFS", "vfs rc", r); }
     node_put(nd); node_put(od);
     return r;
 }

@@ -189,6 +189,74 @@ else
     echo "[!] musl не собран ($MUSL_OUT/lib/libc.a) - запусти ./build_musl.sh, MuslTest пропущен"
 fi
 
+# Динамически слинкованный MuslTest: PT_INTERP=/lib/ld-musl-x86_64.so.1, libc.so подгружает линкер.
+LD_SO="$MUSL_OUT/lib/ld-musl-x86_64.so.1"
+DYN_OK=0
+if [ -f "$MUSL_OUT/lib/libc.so" ] && [ -f "$LD_SO" ]; then
+    echo "[*] MuslTest (динамический, ld-musl)..."
+    $CC $CFLAGS_MUSL -c SysApps/MuslTest.c -o build/musltest_dyn.o
+    $LD_KERN -m elf_x86_64 --dynamic-linker=/lib/ld-musl-x86_64.so.1 \
+        -z max-page-size=4096 -z separate-code -z norelro \
+        -o build/musltest_dyn.elf \
+        $MUSL_OUT/lib/crt1.o $MUSL_OUT/lib/crti.o build/musltest_dyn.o \
+        -L$MUSL_OUT/lib -lc $MUSL_OUT/lib/crtn.o
+    ls -lh build/musltest_dyn.elf
+    DYN_OK=1
+else
+    echo "[!] нет libc.so / ld-musl-x86_64.so.1 - запусти ./build_musl.sh заново, динамический MuslTest пропущен"
+fi
+
+# zlib (./build_zlib.sh): ZlibTest статически (libz.a) и динамически (libz.so.1 из /lib)
+ZLIB_OUT="Resources/zlib/out"
+ZLIB_OK=0; ZLIB_DYN_OK=0
+if [ -f "$ZLIB_OUT/lib/libz.a" ] && [ -f SysApps/ZlibTest.c ] && [ -f "$MUSL_OUT/lib/libc.a" ]; then
+    echo "[*] ZlibTest (userspace, musl + libz.a)..."
+    $CC $CFLAGS_MUSL -I$ZLIB_OUT/include -c SysApps/ZlibTest.c -o build/zlibtest.o
+    $LD_KERN $LDFLAGS_MUSL -o build/zlibtest.elf \
+        $MUSL_OUT/lib/crt1.o $MUSL_OUT/lib/crti.o build/zlibtest.o \
+        $ZLIB_OUT/lib/libz.a $MUSL_OUT/lib/libc.a $MUSL_OUT/lib/crtn.o
+    ls -lh build/zlibtest.elf
+    ZLIB_OK=1
+    if [ "$DYN_OK" = "1" ] && [ -f "$ZLIB_OUT/lib/libz.so.1" ]; then
+        echo "[*] ZlibTest (динамический: ld-musl + libz.so.1)..."
+        $LD_KERN -m elf_x86_64 --dynamic-linker=/lib/ld-musl-x86_64.so.1 \
+            -z max-page-size=4096 -z separate-code -z norelro \
+            -o build/zlibtest_dyn.elf \
+            $MUSL_OUT/lib/crt1.o $MUSL_OUT/lib/crti.o build/zlibtest.o \
+            -L$ZLIB_OUT/lib -L$MUSL_OUT/lib -lz -lc $MUSL_OUT/lib/crtn.o
+        ls -lh build/zlibtest_dyn.elf
+        ZLIB_DYN_OK=1
+    fi
+else
+    echo "[!] zlib не собран ($ZLIB_OUT/lib/libz.a) или нет SysApps/ZlibTest.c - запусти ./build_zlib.sh, ZlibTest пропущен"
+fi
+
+# libffi (./build_ffi.sh): FfiTest статически (libffi.a) и динамически (libffi.so.8 из /lib)
+FFI_OUT="Resources/libffi/out"
+FFI_OK=0; FFI_DYN_OK=0
+if [ -f "$FFI_OUT/lib/libffi.a" ] && [ -f SysApps/FfiTest.c ] && [ -f "$MUSL_OUT/lib/libc.a" ]; then
+    echo "[*] FfiTest (userspace, musl + libffi.a)..."
+    $CC $CFLAGS_MUSL -I$FFI_OUT/include -c SysApps/FfiTest.c -o build/ffitest.o
+    $LD_KERN $LDFLAGS_MUSL -o build/ffitest.elf \
+        $MUSL_OUT/lib/crt1.o $MUSL_OUT/lib/crti.o build/ffitest.o \
+        $FFI_OUT/lib/libffi.a $MUSL_OUT/lib/libc.a $MUSL_OUT/lib/crtn.o
+    ls -lh build/ffitest.elf
+    FFI_OK=1
+    FFI_SO="$(ls "$FFI_OUT"/lib/libffi.so.[0-9]* 2>/dev/null | head -n1)"
+    if [ "$DYN_OK" = "1" ] && [ -n "$FFI_SO" ]; then
+        echo "[*] FfiTest (динамический: ld-musl + $(basename "$FFI_SO"))..."
+        $LD_KERN -m elf_x86_64 --dynamic-linker=/lib/ld-musl-x86_64.so.1 \
+            -z max-page-size=4096 -z separate-code -z norelro \
+            -o build/ffitest_dyn.elf \
+            $MUSL_OUT/lib/crt1.o $MUSL_OUT/lib/crti.o build/ffitest.o \
+            -L$FFI_OUT/lib -L$MUSL_OUT/lib -lffi -lc $MUSL_OUT/lib/crtn.o
+        ls -lh build/ffitest_dyn.elf
+        FFI_DYN_OK=1
+    fi
+else
+    echo "[!] libffi не собран ($FFI_OUT/lib/libffi.a) или нет SysApps/FfiTest.c - запусти ./build_ffi.sh, FfiTest пропущен"
+fi
+
 echo "[*] Загрузчик UEFI..."
 $MGW $CFLAGS_BOOT -c bootloader.c -o build/bootloader.o
 $MGW $LDFLAGS_BOOT build/bootloader.o -o build/bootloader.efi
@@ -310,9 +378,43 @@ if command -v mformat >/dev/null; then
     mcopy -i "$DATA_FAT" build/browser.elf ::APPS/browser.elf
     echo "[OK] build/browser.elf -> ::APPS/browser.elf"
 
+    # mcopy без вопросов: -D o = при конфликте имён перезаписывать, </dev/null = не ждать ввода (ошибка видна, скрипт идёт дальше)
+    # timeout 60: если mtools повиснет, увидим на каком файле, а не вечное ожидание
+    mc()  { echo "    ... mcopy $*"; timeout 60 mcopy -D o -o -i "$DATA_FAT" "$@" </dev/null || echo "[!] mcopy не смог скопировать (код $?): $*"; }
+    mdd() { timeout 30 mmd -i "$DATA_FAT" "$@" </dev/null >/dev/null 2>&1 || true; }
+
     if [ "$MUSL_OK" = "1" ]; then
         mcopy -i "$DATA_FAT" build/musltest.elf ::APPS/musltest.elf
         echo "[OK] build/musltest.elf -> ::APPS/musltest.elf"
+    fi
+
+    if [ "$DYN_OK" = "1" ]; then
+        mc build/musltest_dyn.elf ::APPS/musltest_dyn.elf
+        echo "[OK] build/musltest_dyn.elf -> ::APPS/musltest_dyn.elf"
+        mdd ::LIB
+        mc "$LD_SO" ::LIB/ld-musl-x86_64.so.1
+        echo "[OK] ld-musl-x86_64.so.1 -> ::LIB/  (ядро при загрузке копирует в /lib)"
+    fi
+
+    if [ "$ZLIB_OK" = "1" ]; then
+        mc build/zlibtest.elf ::APPS/zlibtest.elf
+        echo "[OK] build/zlibtest.elf -> ::APPS/zlibtest.elf"
+    fi
+    if [ "$ZLIB_DYN_OK" = "1" ]; then
+        mc build/zlibtest_dyn.elf ::APPS/zlibtest_dyn.elf
+        mdd ::LIB
+        mc "$ZLIB_OUT/lib/libz.so.1" ::LIB/libz.so.1
+        echo "[OK] zlibtest_dyn.elf -> ::APPS/, libz.so.1 -> ::LIB/"
+    fi
+    if [ "$FFI_OK" = "1" ]; then
+        mc build/ffitest.elf ::APPS/ffitest.elf
+        echo "[OK] build/ffitest.elf -> ::APPS/ffitest.elf"
+    fi
+    if [ "$FFI_DYN_OK" = "1" ]; then
+        mc build/ffitest_dyn.elf ::APPS/ffitest_dyn.elf
+        mdd ::LIB
+        mc "$FFI_SO" "::LIB/$(basename "$FFI_SO")"
+        echo "[OK] ffitest_dyn.elf -> ::APPS/, $(basename "$FFI_SO") -> ::LIB/"
     fi
 else
     echo "[!] mtools нет — pacman -S mingw-w64-ucrt-x86_64-mtools"

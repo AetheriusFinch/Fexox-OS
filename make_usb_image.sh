@@ -84,7 +84,21 @@ mmd -i "$PART" ::APPS 2>/dev/null || true
 [ -f build/calc.elf ]    && mcopy -i "$PART" build/calc.elf    ::APPS/calc.elf    && echo "[OK] calc.elf -> ::APPS/calc.elf"
 [ -f build/syslogs.elf ] && mcopy -i "$PART" build/syslogs.elf ::APPS/syslogs.elf && echo "[OK] syslogs.elf -> ::APPS/syslogs.elf"
 [ -f build/browser.elf ]  && mcopy -i "$PART" build/browser.elf  ::APPS/browser.elf  && echo "[OK] browser.elf -> ::APPS/browser.elf"
-[ -f build/musltest.elf ] && mcopy -i "$PART" build/musltest.elf ::APPS/musltest.elf && echo "[OK] musltest.elf -> ::APPS/musltest.elf"
+
+# ---- остальные приложения и тесты (musl / zlib / libffi) ----
+for e in musltest musltest_dyn zlibtest zlibtest_dyn ffitest ffitest_dyn; do
+    if [ -f "build/$e.elf" ]; then
+        mcopy -i "$PART" "build/$e.elf" "::APPS/$e.elf" && echo "[OK] $e.elf -> ::APPS/$e.elf"
+    fi
+done
+
+# ---- /lib: динамический линкер и .so (ядро при загрузке копирует ::LIB в /lib) ----
+mmd -i "$PART" ::LIB 2>/dev/null || true
+for l in "Resources/musl/out/lib/ld-musl-x86_64.so.1" "Resources/zlib/out/lib/libz.so.1" Resources/libffi/out/lib/libffi.so.[0-9]*; do
+    if [ -f "$l" ]; then
+        mcopy -i "$PART" "$l" "::LIB/$(basename "$l")" && echo "[OK] $(basename "$l") -> ::LIB/"
+    fi
+done
 
 if [ "$FHFS_MB" = "0" ]; then
     cp -f "$PART" "$IMG"

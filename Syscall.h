@@ -61,6 +61,8 @@
 /* file-manager helpers */
 #define SYS_MOUNT_INFO    534   /* a1 = index, a2 = sc_mount_info_t *               -> 0 / -ENOENT past the end */
 #define SYS_IMAGE_LOAD    535   /* a1 = path, a2 = sc_image_req_t *                  -> 0 / -errno */
+#define SYS_LAUNCH_ELF    536   /* a1 = path of an .elf: starts it as a new program (like a desktop icon) -> tid / -errno */
+#define SYS_DESKTOP_SHORTCUT 537 /* a1 = path of an .elf, a2 = title or 0: puts an icon on the desktop -> 0 queued / 1 already there / -errno */
 
 #define SYS_NET_SOCKET    700
 #define SYS_NET_CONNECT   701

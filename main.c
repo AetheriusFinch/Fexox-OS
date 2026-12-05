@@ -1156,6 +1156,7 @@ skip_fs:;
     }
     kout("[OK] scheduler\n");
     if (storage_start_services() != 0) kout("[WARN] storage services not fully started\n");
+    { extern void ui_jobs_start(void); ui_jobs_start(); }      /* icon launches / desktop.cfg saves run here, not in the timer interrupt */
     DBG_MSG("KR", "19 sched ok");
     boot_mark("stage 6: sched ok");
 

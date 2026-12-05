@@ -282,6 +282,7 @@ static const char *const MARK_LEGACY[] = { "/kernel.bin", "/EFI", "/UI", "/APPS"
 static void make_system_dirs(void) {
     ensure_dir("/boot", 0755); ensure_dir("/mnt", 0755); ensure_dir("/UI", 0755);
     ensure_dir("/APPS", 0755); ensure_dir("/tmp", 01777); ensure_dir("/etc", 0755);
+    ensure_dir("/lib", 0755);                      /* ld-musl-x86_64.so.1 + shared libraries */
 }
 
 static int mount_fhfs_root(blkdev_t *d) {
@@ -414,6 +415,7 @@ static void seed_from_boot(void) {
     slog("[STORAGE] seeding FHFS from /boot ...\n");
     seed_dir("/boot/UI",   "/UI",   false, 0);
     seed_dir("/boot/APPS", "/APPS", true,  0);
+    seed_dir("/boot/LIB",  "/lib",  true,  0);            /* dynamic linker and .so files */
     copy_file("/boot/init", "/init", 0755, true);
     vfs_sync_all();
     slog("[STORAGE] seeding done\n");

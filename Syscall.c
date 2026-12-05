@@ -2195,6 +2195,47 @@ static int64_t sc_mount_info(uint64_t idx, uint64_t ptr) {
     return 0;
 }
 
+
+/* ---- file manager: run a program / put its icon on the desktop ---- */
+extern int ui_desktop_add_shortcut(const char *elf, const char *title);
+
+static int64_t sc_launch_elf(uint64_t path_ptr) {
+    char path[VFS_MAX_PATH];
+    if (sc_copy_path((const char *)(uintptr_t)path_ptr, path, sizeof(path)) < 0)
+        return -(int64_t)EFAULT;
+    vfs_attr_t xa; int xr = vfs_getattr(path, 1, &xa);
+    if (xr) return sc_vfs_errno(xr);
+    if ((xa.mode & 0170000u) == 0040000u) return -(int64_t)EACCES;
+    if ((xr = vfs_access2(path, VFS_PERM_X, 0, 1)) != 0) return sc_vfs_errno(xr);
+    const char *base = path;
+    for (const char *q = path; *q; q++) if (*q == '/') base = q + 1;
+    char name[32];
+    strncpy(name, base, sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    const char *av[2] = { path, NULL };
+    const char *ev[1] = { NULL };
+    int tid = elf64_spawn_ex(path, name, 0, av, ev);
+    if (tid < 0) {
+        if (tid == ELF_ERR_INTERP) return -(int64_t)8;
+        if (tid == ELF_ERR_IO)     return -(int64_t)ENOENT;
+        if (tid == ELF_ERR_NOMEM)  return -(int64_t)ENOMEM;
+        if (tid == ELF_ERR_MAGIC || tid == ELF_ERR_CLASS || tid == ELF_ERR_ARCH) return -(int64_t)EACCES;
+        return -(int64_t)EINVAL;
+    }
+    return tid;
+}
+
+static int64_t sc_desktop_shortcut(uint64_t path_ptr, uint64_t title_ptr) {
+    char path[256], title[48];
+    if (sc_copy_path((const char *)(uintptr_t)path_ptr, path, sizeof(path)) < 0) return -(int64_t)EFAULT;
+    title[0] = '\0';
+    if (title_ptr && sc_copy_string((const char *)(uintptr_t)title_ptr, title, sizeof(title)) < 0) title[0] = '\0';
+    vfs_attr_t xa; int xr = vfs_getattr(path, 1, &xa);
+    if (xr) return sc_vfs_errno(xr);
+    if ((xa.mode & 0170000u) == 0040000u) return -(int64_t)EISDIR;
+    return (int64_t)ui_desktop_add_shortcut(path, title);
+}
+
 static int64_t sc_image_load(uint64_t path_ptr, uint64_t req_ptr) {
     if (!syscall_validate_ptr((void *)(uintptr_t)req_ptr, sizeof(sc_image_req_t))) return -(int64_t)EFAULT;
     sc_image_req_t *rq = (sc_image_req_t *)(uintptr_t)req_ptr;
@@ -3686,6 +3727,7 @@ static int64_t sc_prctl(uint64_t option, uint64_t a2) {
 #define SC_DTYPE_LNK      10
 
 static int64_t sc_vfs_errno(int r) {
+    if (r == VFS_OK) return 0;          /* success is not an error: callers do `return SC_ERR(vfs_xxx())` */
     switch (r) {
     case VFS_ERR_NOENT:  return -(int64_t)ENOENT;
     case VFS_ERR_NOMEM:  return -(int64_t)ENOMEM;
@@ -3941,8 +3983,11 @@ static int64_t sc_mknodat(uint64_t dirfd, uint64_t path_ptr, uint64_t mode, uint
 }
 static int64_t sc_mknod(uint64_t path_ptr, uint64_t mode, uint64_t dev) { return sc_mknodat((uint64_t)(int64_t)AT_FDCWD, path_ptr, mode, dev); }
 static int64_t sc_unlinkat(uint64_t dirfd, uint64_t path_ptr, uint64_t flags) {
-    char path[VFS_MAX_PATH]; int64_t pr = sc_getpath(dirfd, path_ptr, path, sizeof path); if (pr) return pr;
-    return SC_ERR((flags & AT_REMOVEDIR) ? vfs_rmdir2(path) : vfs_unlink2(path));
+    char path[VFS_MAX_PATH]; int64_t pr = sc_getpath(dirfd, path_ptr, path, sizeof path);
+    if (pr) { DBG_RC("SC", "unlink: sc_getpath rc", pr); return pr; }
+    int vr = (flags & AT_REMOVEDIR) ? vfs_rmdir2(path) : vfs_unlink2(path);
+    if (vr) { dbg_puts("[SC] unlink '"); dbg_puts(path); DBG_RC("SC", "' failed, vfs rc", vr); }
+    return SC_ERR(vr);
 }
 static int64_t sc_unlink(uint64_t path_ptr) { return sc_unlinkat((uint64_t)(int64_t)AT_FDCWD, path_ptr, 0); }
 static int64_t sc_rmdir(uint64_t path_ptr)  { return sc_unlinkat((uint64_t)(int64_t)AT_FDCWD, path_ptr, AT_REMOVEDIR); }
@@ -3962,11 +4007,12 @@ static int sc_rename_copy(const char *op, const char *np) {
 }
 static int64_t sc_renameat2(uint64_t odfd, uint64_t optr, uint64_t ndfd, uint64_t nptr, uint64_t flags) {
     char op[VFS_MAX_PATH], np[VFS_MAX_PATH];
-    int64_t pr = sc_getpath(odfd, optr, op, sizeof op); if (pr) return pr;
-    pr = sc_getpath(ndfd, nptr, np, sizeof np); if (pr) return pr;
+    int64_t pr = sc_getpath(odfd, optr, op, sizeof op); if (pr) { DBG_RC("SC", "rename: getpath(old) rc", pr); return pr; }
+    pr = sc_getpath(ndfd, nptr, np, sizeof np); if (pr) { DBG_RC("SC", "rename: getpath(new) rc", pr); return pr; }
     if (flags & ~1ULL) return -(int64_t)EINVAL;
     int r = vfs_rename2(op, np, (uint32_t)flags);
-    if (r == VFS_ERR_UNSUP && !flags) r = sc_rename_copy(op, np);
+    if (r == VFS_ERR_UNSUP && !flags) { DBG_MSG("SC", "rename: fs has no native rename, copy+delete"); r = sc_rename_copy(op, np); }
+    if (r) { dbg_puts("[SC] rename '"); dbg_puts(op); dbg_puts("' -> '"); dbg_puts(np); DBG_RC("SC", "' failed, rc", r); }
     return SC_ERR(r);
 }
 static int64_t sc_renameat(uint64_t odfd, uint64_t optr, uint64_t ndfd, uint64_t nptr) { return sc_renameat2(odfd, optr, ndfd, nptr, 0); }
@@ -4462,6 +4508,8 @@ static int64_t sc_dispatch_inner(uint64_t nr,
     case SYS_DISPLAY_WAIT:    return sc_display_wait(a1, a2);
     case SYS_MOUNT_INFO:      return sc_mount_info(a1, a2);
     case SYS_IMAGE_LOAD:      return sc_image_load(a1, a2);
+    case SYS_LAUNCH_ELF:      return sc_launch_elf(a1);
+    case SYS_DESKTOP_SHORTCUT: return sc_desktop_shortcut(a1, a2);
     case SYS_KBD_READ_CHAR:   return sc_kbd_read_char(a1);
     case SYS_KLOG_READ:       return sc_klog_read(a1, a2, a3);
     case SYS_NET_SOCKET:      return sc_net_socket(a1);

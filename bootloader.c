@@ -60,6 +60,13 @@ static EFI_GUID EFI_LOADED_IMAGE_PROTOCOL_GUID =
 static EFI_GUID EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID =
     {0x9042a9de, 0x23dc, 0x4a38, {0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a}};
 
+/* EDID of the attached monitor (UEFI spec 12.9): lets us find the panel's native resolution */
+static EFI_GUID EFI_EDID_ACTIVE_PROTOCOL_GUID =
+    {0xbd8c1056, 0x9f36, 0x44ec, {0x92, 0xa8, 0xa6, 0x33, 0x7f, 0x81, 0x79, 0x86}};
+static EFI_GUID EFI_EDID_DISCOVERED_PROTOCOL_GUID =
+    {0x1c0c34f6, 0xd380, 0x41fa, {0xa0, 0x49, 0x8a, 0xd0, 0x6c, 0x1a, 0x66, 0xaa}};
+typedef struct { UINT32 SizeOfEdid; UINT8 *Edid; } EFI_EDID_PROTOCOL;
+
  
 
 
@@ -373,6 +380,83 @@ static int parse_resolution(const char *s, UINT32 *w, UINT32 *h) {
  
 
 
+
+/* Picks the PHYSICAL GOP mode.  Many firmwares start in a 4:3 mode (1024x768 ...) even on a 16:9
+   panel, and the monitor then stretches it sideways.  FDD scales the logical desktop on top of the
+   physical mode, so the physical mode must be the panel's native one:
+     1) the preferred timing from the monitor's EDID, if GOP has exactly that mode;
+     2) otherwise, only when the current mode is not widescreen: the biggest 16:9 / 16:10 mode
+        up to 1920x1200;
+     3) otherwise the firmware's mode is left alone. */
+static void bl_select_native_gop_mode(EFI_BOOT_SERVICES *BS, EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
+                                      EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *ConOut) {
+    if (!gop || !gop->Mode || !gop->Mode->Info) return;
+    UINT32 cur_w = gop->Mode->Info->HorizontalResolution;
+    UINT32 cur_h = gop->Mode->Info->VerticalResolution;
+    UINT32 nat_w = 0, nat_h = 0;
+
+    EFI_EDID_PROTOCOL *edid = NULL;
+    if (BS->LocateProtocol(&EFI_EDID_ACTIVE_PROTOCOL_GUID, NULL, (void **)&edid) != EFI_SUCCESS ||
+        !edid || !edid->Edid || edid->SizeOfEdid < 128)
+        if (BS->LocateProtocol(&EFI_EDID_DISCOVERED_PROTOCOL_GUID, NULL, (void **)&edid) != EFI_SUCCESS ||
+            !edid || !edid->Edid || edid->SizeOfEdid < 128)
+            edid = NULL;
+    if (edid) {
+        const UINT8 *e = edid->Edid + 54;                 /* first detailed timing = preferred */
+        if (e[0] || e[1]) {                               /* pixel clock != 0 -> a timing, not a text block */
+            nat_w = (UINT32)e[2] | ((UINT32)(e[4] & 0xF0u) << 4);
+            nat_h = (UINT32)e[5] | ((UINT32)(e[7] & 0xF0u) << 4);
+        }
+        DBG_VAL("BL", "EDID native w", nat_w);
+        DBG_VAL("BL", "EDID native h", nat_h);
+    } else {
+        DBG_MSG("BL", "no EDID protocol");
+    }
+
+    int    have = 0;
+    UINT32 best = 0, bw = 0, bh = 0;
+    if (nat_w >= 640 && nat_h >= 480) {
+        for (UINT32 m = 0; m < gop->Mode->MaxMode; m++) {
+            EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *qi = NULL; UINTN qsz = 0;
+            if (gop->QueryMode(gop, m, &qsz, &qi) != EFI_SUCCESS || !qi) continue;
+            if (qi->PixelFormat == PixelBltOnly) continue;
+            if (qi->HorizontalResolution == nat_w && qi->VerticalResolution == nat_h) {
+                best = m; bw = nat_w; bh = nat_h; have = 1; break;
+            }
+        }
+    }
+    if (!have && (UINT64)cur_w * 10u < (UINT64)cur_h * 15u) {          /* current aspect < 1.5: 4:3 / 5:4 */
+        UINT64 best_px = 0;
+        for (UINT32 m = 0; m < gop->Mode->MaxMode; m++) {
+            EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *qi = NULL; UINTN qsz = 0;
+            if (gop->QueryMode(gop, m, &qsz, &qi) != EFI_SUCCESS || !qi) continue;
+            if (qi->PixelFormat == PixelBltOnly) continue;
+            UINT32 w = qi->HorizontalResolution, h = qi->VerticalResolution;
+            if (w < 1024 || h < 576 || w > 1920 || h > 1200) continue;
+            UINT64 d169 = (UINT64)w * 9u  > (UINT64)h * 16u ? (UINT64)w * 9u  - (UINT64)h * 16u : (UINT64)h * 16u - (UINT64)w * 9u;
+            UINT64 d1610 = (UINT64)w * 10u > (UINT64)h * 16u ? (UINT64)w * 10u - (UINT64)h * 16u : (UINT64)h * 16u - (UINT64)w * 10u;
+            UINT64 tol = (UINT64)h * 16u / 50u;                        /* 2 % */
+            if (d169 > tol && d1610 > tol) continue;
+            if ((UINT64)w * h > best_px) { best_px = (UINT64)w * h; best = m; bw = w; bh = h; have = 1; }
+        }
+    }
+    if (!have || (bw == cur_w && bh == cur_h)) return;
+    if (gop->SetMode(gop, best) == EFI_SUCCESS) {
+        DBG_VAL("BL", "GOP native mode w", bw);
+        DBG_VAL("BL", "GOP native mode h", bh);
+        bl_log(ConOut, "[OK] GOP native mode selected\r\n");
+    } else {
+        bl_log(ConOut, "[WARN] GOP SetMode(native) failed, keeping firmware mode\r\n");
+    }
+}
+
+/* FexoxDriverDisplay now does the resolution switching inside the kernel (logical size on top of
+   the firmware's own GOP mode).  The physical GOP mode must stay the monitor's native one, otherwise
+   a stale \\display.cfg left over from the old "reboot into a new mode" scheme puts the panel into a
+   4:3 mode and the monitor stretches it.  Set to 1 only to bring the old behaviour back. */
+#ifndef BL_USE_DISPLAY_CFG
+#define BL_USE_DISPLAY_CFG 0
+#endif
 
 static int bl_read_display_cfg(EFI_FILE_PROTOCOL *root, UINT32 *out_w, UINT32 *out_h) {
     if (!root) return 0;
@@ -705,8 +789,9 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
 
 
             bl_write_modes_txt(root, gop);    
+            bl_select_native_gop_mode(BS, gop, ConOut);
             UINT32 want_w = 0, want_h = 0;
-            if (bl_read_display_cfg(root, &want_w, &want_h)) {
+            if (BL_USE_DISPLAY_CFG && bl_read_display_cfg(root, &want_w, &want_h)) {
                 DBG_VAL("BL", "display.cfg want_w", want_w);
                 DBG_VAL("BL", "display.cfg want_h", want_h);
 

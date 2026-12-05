@@ -222,9 +222,9 @@ static void build_user_stack(elf64_image_t *img, const char *prog,
         { AT_PHENT,  sizeof(Elf64_Phdr) },
         { AT_PHNUM,  img->phnum },
         { AT_PAGESZ, PAGE_SIZE },
-        { AT_BASE,   0 },
+        { AT_BASE,   img->interp_base },
         { AT_FLAGS,  0 },
-        { AT_ENTRY,  img->entry },
+        { AT_ENTRY,  img->prog_entry ? img->prog_entry : img->entry },
         { AT_UID, 0 }, { AT_EUID, 0 }, { AT_GID, 0 }, { AT_EGID, 0 },
         { AT_CLKTCK, 100 },
         { AT_SECURE, 0 },
@@ -254,6 +254,144 @@ static void build_user_stack(elf64_image_t *img, const char *prog,
 
  
 
+
+/* ------------------------- dynamic linker support ------------------------- */
+#define INTERP_LOAD_BASE  0x00007F0000000000ULL   /* ld-musl lives here (above the FB window, below the stack) */
+extern size_t strlcpy(char *dst, const char *src, size_t n);
+extern char  *strrchr(const char *s, int c);
+extern char  *strncat(char *dst, const char *src, size_t n);
+
+/* Maps every PT_LOAD of `fd` at load_base into out->pml4_phys and appends it to out->segs.
+   On error out->nseg already counts what was mapped, the caller does elf64_free(out). */
+static int elf_map_loads(int fd, const Elf64_Ehdr *eh, const Elf64_Phdr *phdrs,
+                         uint64_t load_base, elf64_image_t *out, bool main_prog)
+{
+    for (uint16_t i = 0; i < eh->e_phnum; i++) {
+        const Elf64_Phdr *ph = &phdrs[i];
+        if (ph->p_type != PT_LOAD) continue;
+        if (out->nseg >= ELF64_MAX_SEGS) {
+            DBG_MSG("ELF", "too many PT_LOAD segments");
+            return ELF_ERR_INVAL;
+        }
+        if (ph->p_memsz == 0) continue;
+
+        if (main_prog && eh->e_phoff >= ph->p_offset && eh->e_phoff < ph->p_offset + ph->p_filesz)
+            out->phdr_va = ph->p_vaddr + load_base + (eh->e_phoff - ph->p_offset);
+
+        if (ph->p_memsz > ELF_MAX_SEG_BYTES || ph->p_filesz > ph->p_memsz) {
+            DBG_MSG("ELF", "invalid segment sizes");
+            return ELF_ERR_INVAL;
+        }
+
+        uint64_t seg_vaddr = ROUND_DOWN(ph->p_vaddr + load_base, PAGE_SIZE);
+        uint64_t seg_vend  = ROUND_UP(ph->p_vaddr + load_base + ph->p_memsz, PAGE_SIZE);
+        uint64_t seg_pages = (seg_vend - seg_vaddr) >> PAGE_SHIFT;
+
+        for (uint32_t k = 0; k < out->nseg; k++) {            /* two segments must not share a page */
+            uint64_t ks = out->segs[k].vaddr, ke = ks + (out->segs[k].num_pages << PAGE_SHIFT);
+            if (seg_vaddr < ke && seg_vend > ks) {
+                DBG_MSG("ELF", "PT_LOAD segments share a page: link with -z max-page-size=4096 -z separate-code");
+                return ELF_ERR_INVAL;
+            }
+        }
+
+        DBG_VAL("ELF", "seg vaddr",  seg_vaddr);
+        DBG_VAL("ELF", "seg pages",  seg_pages);
+
+        uint64_t phys = pmm_alloc_frames((size_t)seg_pages, 1);
+        if (phys == (uint64_t)-1) {
+            DBG_MSG("ELF", "pmm_alloc_frames OOM for segment");
+            return ELF_ERR_NOMEM;
+        }
+        uint8_t *kva = (uint8_t *)(uintptr_t)(phys + ELF_DIRECT_MAP_OFFSET);
+        memset(kva, 0, (size_t)(seg_pages << PAGE_SHIFT));
+
+        if (ph->p_filesz > 0) {
+            uint64_t page_offset = (ph->p_vaddr + load_base) - seg_vaddr;
+            uint8_t *dst = kva + page_offset;
+            if (vfs_seek(fd, (int64_t)ph->p_offset, 0) < 0) {
+                DBG_MSG("ELF", "seek to segment data failed");
+                pmm_free_frames(phys, (size_t)seg_pages);
+                return ELF_ERR_IO;
+            }
+            uint64_t remain = ph->p_filesz, written = 0;
+            while (remain > 0) {
+                int64_t chunk = vfs_read(fd, dst + written, remain);
+                if (chunk <= 0) {
+                    DBG_MSG("ELF", "vfs_read segment data failed");
+                    pmm_free_frames(phys, (size_t)seg_pages);
+                    return ELF_ERR_IO;
+                }
+                written += (uint64_t)chunk;
+                remain  -= (uint64_t)chunk;
+            }
+        }
+
+        bool seg_rw   = (ph->p_flags & PF_W) != 0;
+        bool seg_exec = (ph->p_flags & PF_X) != 0;
+        for (uint64_t p = 0; p < seg_pages; p++) {
+            uint64_t va = seg_vaddr + (p << PAGE_SHIFT);
+            uint64_t pa = phys      + (p << PAGE_SHIFT);
+            if (vmm_map_user_in(out->pml4_phys, va, pa, seg_rw, seg_exec) != 0) {
+                DBG_MSG("ELF", "vmm_map_user_in failed");
+                pmm_free_frames(phys, (size_t)seg_pages);
+                return ELF_ERR_NOMEM;
+            }
+        }
+        out->segs[out->nseg].vaddr     = seg_vaddr;
+        out->segs[out->nseg].num_pages = seg_pages;
+        out->segs[out->nseg].phys_base = phys;
+        out->segs[out->nseg].exec      = seg_exec;
+        out->segs[out->nseg].write     = seg_rw;
+        out->nseg++;
+    }
+    return ELF_OK;
+}
+
+/* Loads the program interpreter named by PT_INTERP (ld-musl-x86_64.so.1) at INTERP_LOAD_BASE into
+   the same address space.  Afterwards out->entry is the interpreter's entry (the kernel starts it,
+   it relocates the program and jumps to out->prog_entry = AT_ENTRY). */
+static int elf_load_interp(const char *ipath, elf64_image_t *out) {
+    int fd = vfs_open(ipath, O_RDONLY);
+    if (fd < 0) {                                   /* /lib may not be seeded yet: try the usual places */
+        static const char *const dirs[] = { "/lib/", "/APPS/", "/boot/LIB/", "/boot/APPS/", NULL };
+        const char *base = strrchr(ipath, '/');
+        base = base ? base + 1 : ipath;
+        for (int d = 0; dirs[d] && fd < 0; d++) {
+            char p[192];
+            strlcpy(p, dirs[d], sizeof(p));
+            strncat(p, base, sizeof(p) - strlen(p) - 1);
+            fd = vfs_open(p, O_RDONLY);
+        }
+    }
+    if (fd < 0) { DBG_MSG("ELF", "interpreter (ld-musl) not found"); return ELF_ERR_INTERP; }
+
+    Elf64_Ehdr ih;
+    if (vfs_read(fd, &ih, sizeof(ih)) != (int64_t)sizeof(ih)) { vfs_close(fd); return ELF_ERR_IO; }
+    int vr = elf64_validate_header(&ih);
+    if (vr != ELF_OK) { vfs_close(fd); return vr; }
+    if (ih.e_type != ET_DYN || ih.e_phnum == 0 || ih.e_phnum > ELF_MAX_PHDRS) {
+        DBG_MSG("ELF", "interpreter must be a shared object (ET_DYN)");
+        vfs_close(fd);
+        return ELF_ERR_INTERP;
+    }
+    size_t pb = (size_t)ih.e_phnum * sizeof(Elf64_Phdr);
+    Elf64_Phdr *ph = (Elf64_Phdr *)kmalloc(pb);
+    if (!ph) { vfs_close(fd); return ELF_ERR_NOMEM; }
+    if (vfs_seek(fd, (int64_t)ih.e_phoff, 0) < 0 || vfs_read(fd, ph, pb) != (int64_t)pb) {
+        kfree(ph); vfs_close(fd); return ELF_ERR_IO;
+    }
+    int r = elf_map_loads(fd, &ih, ph, INTERP_LOAD_BASE, out, false);
+    kfree(ph);
+    vfs_close(fd);
+    if (r != ELF_OK) return r;
+
+    out->interp_base = INTERP_LOAD_BASE;
+    out->entry       = ih.e_entry + INTERP_LOAD_BASE;
+    DBG_VAL("ELF", "interp base",  out->interp_base);
+    DBG_VAL("ELF", "interp entry", out->entry);
+    return ELF_OK;
+}
 
 int elf64_load_ex(const char *path, const char *const *argv, const char *const *envp,
                   elf64_image_t *out) {
@@ -329,13 +467,22 @@ int elf64_load_ex(const char *path, const char *const *argv, const char *const *
     }
 
      
+    char interp[128];
+    bool has_interp = false;
     for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
-        if (phdrs[i].p_type == PT_INTERP) {
-            DBG_MSG("ELF", "PT_INTERP found: dynamic linking not supported");
+        if (phdrs[i].p_type != PT_INTERP) continue;
+        if (phdrs[i].p_filesz < 2 || phdrs[i].p_filesz >= sizeof(interp) ||
+            vfs_seek(fd, (int64_t)phdrs[i].p_offset, 0) < 0 ||
+            vfs_read(fd, interp, phdrs[i].p_filesz) != (int64_t)phdrs[i].p_filesz) {
+            DBG_MSG("ELF", "bad PT_INTERP");
             kfree(phdrs);
             vfs_close(fd);
             return ELF_ERR_INTERP;
         }
+        interp[phdrs[i].p_filesz] = 0;
+        has_interp = true;
+        DBG_MSG("ELF", "PT_INTERP found, loading the dynamic linker");
+        break;
     }
 
      
@@ -358,117 +505,31 @@ int elf64_load_ex(const char *path, const char *const *argv, const char *const *
     uint64_t load_base = (ehdr.e_type == ET_DYN) ? PIE_LOAD_BASE : 0ULL;
     out->load_base = load_base;
     out->entry     = ehdr.e_entry + load_base;
+    out->prog_entry = out->entry;
 
     out->phnum = ehdr.e_phnum;
     DBG_VAL("ELF", "load_base",  load_base);
     DBG_VAL("ELF", "entry_virt", out->entry);
 
      
-    uint32_t nseg = 0;
-
-    for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
-        Elf64_Phdr *ph = &phdrs[i];
-        if (ph->p_type != PT_LOAD) continue;
-
-        if (nseg >= ELF64_MAX_SEGS) {
-            DBG_MSG("ELF", "too many PT_LOAD segments");
-             
-            goto err_free_segs;
-        }
-
-        if (ph->p_memsz == 0) continue;
-
-        if (ehdr.e_phoff >= ph->p_offset && ehdr.e_phoff < ph->p_offset + ph->p_filesz)
-            out->phdr_va = ph->p_vaddr + load_base + (ehdr.e_phoff - ph->p_offset);
-
-         
-        if (ph->p_memsz > ELF_MAX_SEG_BYTES || ph->p_filesz > ph->p_memsz) {
-            DBG_MSG("ELF", "invalid segment sizes");
-            goto err_free_segs;
-        }
-
-         
-        uint64_t seg_vaddr = ROUND_DOWN(ph->p_vaddr + load_base, PAGE_SIZE);
-        uint64_t seg_vend  = ROUND_UP(ph->p_vaddr + load_base + ph->p_memsz, PAGE_SIZE);
-        uint64_t seg_pages = (seg_vend - seg_vaddr) >> PAGE_SHIFT;
-
-        DBG_VAL("ELF", "seg vaddr",  seg_vaddr);
-        DBG_VAL("ELF", "seg pages",  seg_pages);
-
-         
-        uint64_t phys = pmm_alloc_frames((size_t)seg_pages, 1);
-        if (phys == (uint64_t)-1) {
-            DBG_MSG("ELF", "pmm_alloc_frames OOM for segment");
-            goto err_free_segs;
-        }
-
-         
-
-        uint8_t *kva = (uint8_t *)(uintptr_t)(phys + ELF_DIRECT_MAP_OFFSET);
-
-         
-        memset(kva, 0, (size_t)(seg_pages << PAGE_SHIFT));
-
-         
-        if (ph->p_filesz > 0) {
-             
-            uint64_t page_offset = (ph->p_vaddr + load_base) - seg_vaddr;
-            uint8_t *dst = kva + page_offset;
-
-            if (vfs_seek(fd, (int64_t)ph->p_offset, 0) < 0) {
-                DBG_MSG("ELF", "seek to segment data failed");
-                pmm_free_frames(phys, (size_t)seg_pages);
-                goto err_free_segs;
-            }
-
-             
-            uint64_t remain = ph->p_filesz;
-            uint64_t written = 0;
-            while (remain > 0) {
-                int64_t chunk = vfs_read(fd, dst + written, remain);
-                if (chunk <= 0) {
-                    DBG_MSG("ELF", "vfs_read segment data failed");
-                    pmm_free_frames(phys, (size_t)seg_pages);
-                    goto err_free_segs;
-                }
-                written += (uint64_t)chunk;
-                remain  -= (uint64_t)chunk;
-            }
-        }
-
-         
-        bool seg_rw   = (ph->p_flags & PF_W) != 0;
-        bool seg_exec = (ph->p_flags & PF_X) != 0;
-
-        for (uint64_t p = 0; p < seg_pages; p++) {
-            uint64_t va = seg_vaddr + (p << PAGE_SHIFT);
-            uint64_t pa = phys      + (p << PAGE_SHIFT);
-            int mr = vmm_map_user_in(out->pml4_phys, va, pa, seg_rw, seg_exec);
-            if (mr != 0) {
-                DBG_MSG("ELF", "vmm_map_user_in failed");
-                 
-                 
-                pmm_free_frames(phys, (size_t)seg_pages);
-                goto err_free_segs;
-            }
-        }
-
-         
-        out->segs[nseg].vaddr      = seg_vaddr;
-        out->segs[nseg].num_pages  = seg_pages;
-        out->segs[nseg].phys_base  = phys;
-        out->segs[nseg].exec       = seg_exec;
-        out->segs[nseg].write      = seg_rw;
-        nseg++;
+    int lr = elf_map_loads(fd, &ehdr, phdrs, load_base, out, true);
+    if (lr != ELF_OK) {
+        kfree(phdrs);
+        vfs_close(fd);
+        elf64_free(out);
+        return lr;
     }
-
-    out->nseg = nseg;
+    uint32_t nseg = out->nseg;
     kfree(phdrs);
     vfs_close(fd);
-
     if (nseg == 0) {
         DBG_MSG("ELF", "no PT_LOAD segments found");
+        elf64_free(out);
         return ELF_ERR_INVAL;
+    }
+    if (has_interp) {                              /* dynamic executable: map ld-musl next to it */
+        int ir = elf_load_interp(interp, out);
+        if (ir != ELF_OK) { elf64_free(out); return ir; }
     }
 
      
@@ -511,13 +572,6 @@ int elf64_load_ex(const char *path, const char *const *argv, const char *const *
     DBG_MSG("ELF", "elf64_load OK");
     return ELF_OK;
 
-err_free_segs:
-    kfree(phdrs);
-    vfs_close(fd);
-     
-    out->nseg = nseg;
-    elf64_free(out);
-    return ELF_ERR_IO;
 }
 
  

@@ -112,7 +112,8 @@ typedef struct __attribute__((packed)) {
  
 
 
-#define ELF64_MAX_SEGS  16      
+#define ELF64_MAX_SEGS  32      /* program + dynamic linker (ld-musl has ~4 PT_LOAD) */
+#define ELF64_MAX_SEGS_UNUSED_MARK 0      
 
 typedef struct {
     Elf64_Addr  vaddr;          
@@ -142,6 +143,11 @@ typedef struct {
                                                                                 
     Elf64_Addr  phdr_va;
     uint16_t    phnum;
+
+    /* dynamic executables (PT_INTERP): entry = interpreter's entry (ld-musl), AT_ENTRY = program's
+       own entry, AT_BASE = where the interpreter was loaded.  Static programs: interp_base = 0. */
+    Elf64_Addr  prog_entry;
+    Elf64_Addr  interp_base;
 
     uint32_t    nseg;
     elf64_seg_t segs[ELF64_MAX_SEGS];

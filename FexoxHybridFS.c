@@ -146,17 +146,17 @@ static int fh_lz_decompress(const uint8_t *src, uint32_t clen, uint8_t *dst, uin
     while (ip < clen) {
         uint8_t tok = src[ip++];
         uint32_t lit = tok >> 4;
-        if (lit == 15) { uint8_t b; do { if (ip >= clen) return FH_ECORRUPT; b = src[ip++]; lit += b; } while (b == 255); }
-        if (ip + lit > clen || op + lit > dlen) return FH_ECORRUPT;
+        if (lit == 15) { uint8_t b; do { if (ip >= clen) { DBG_VAL("FHFS", "ECORRUPT at line", __LINE__); return FH_ECORRUPT; } b = src[ip++]; lit += b; } while (b == 255); }
+        if (ip + lit > clen || op + lit > dlen) { DBG_VAL("FHFS", "ECORRUPT at line", __LINE__); return FH_ECORRUPT; }
         fh_cpy(dst + op, src + ip, lit); ip += lit; op += lit;
         if (ip >= clen) break;
-        if (ip + 2 > clen) return FH_ECORRUPT;
+        if (ip + 2 > clen) { DBG_VAL("FHFS", "ECORRUPT at line", __LINE__); return FH_ECORRUPT; }
         uint32_t off = (uint32_t)src[ip] | ((uint32_t)src[ip + 1] << 8); ip += 2;
-        if (off == 0 || off > op) return FH_ECORRUPT;
+        if (off == 0 || off > op) { DBG_VAL("FHFS", "ECORRUPT at line", __LINE__); return FH_ECORRUPT; }
         uint32_t ml = (tok & 15u);
-        if (ml == 15) { uint8_t b; do { if (ip >= clen) return FH_ECORRUPT; b = src[ip++]; ml += b; } while (b == 255); }
+        if (ml == 15) { uint8_t b; do { if (ip >= clen) { DBG_VAL("FHFS", "ECORRUPT at line", __LINE__); return FH_ECORRUPT; } b = src[ip++]; ml += b; } while (b == 255); }
         ml += 4;
-        if (op + ml > dlen) return FH_ECORRUPT;
+        if (op + ml > dlen) { DBG_VAL("FHFS", "ECORRUPT at line", __LINE__); return FH_ECORRUPT; }
         for (uint32_t i = 0; i < ml; i++) { dst[op] = dst[op - off]; op++; }
     }
     return op == dlen ? FH_OK : FH_ECORRUPT;
@@ -256,7 +256,7 @@ static int fh_bio(fhfs_t *fs, uint64_t blk, uint32_t nb, void *buf, bool wr) {
     while (cnt) {
         uint32_t c = cnt > chunk ? chunk : cnt;
         int r = wr ? blkdev_write(fs->dev, lba, c, p) : blkdev_read(fs->dev, lba, c, p);
-        if (r != VFS_OK) return FH_EIO;
+        if (r != VFS_OK) { DBG_VAL("FHFS", "EIO block io, lba", lba); DBG_RC("FHFS", "EIO block io rc", r); return FH_EIO; }
         lba += c; cnt -= c; p += (uint64_t)c * fs->dev->sector_size;
     }
     return FH_OK;
@@ -407,7 +407,7 @@ static int fh_read_bp(fhfs_t *fs, const fh_bp_t *bp, void *out) {
     uint32_t nb = bp_nblk(bp);
     int r = fh_bread(fs, bp->blk, nb, fs->iobuf);
     if (r) return r;
-    if (fh_cksum(fs->iobuf, bp->clen) != bp->cksum) { fs->cksum_errors++; return FH_ECORRUPT; }
+    if (fh_cksum(fs->iobuf, bp->clen) != bp->cksum) { fs->cksum_errors++; { DBG_VAL("FHFS", "ECORRUPT at line", __LINE__); return FH_ECORRUPT; } }
     if (bp->comp) return fh_lz_decompress(fs->iobuf, bp->clen, (uint8_t *)out, bp->lsize);
     fh_cpy(out, fs->iobuf, bp->lsize);
     return FH_OK;
@@ -486,7 +486,7 @@ static int tree_lookup(fhfs_t *fs, fh_tree_t *t, uint64_t idx, fh_bp_t *out) {
         if (!c) {
             if (!n->ptr[slot].blk) return FH_OK;
             c = tn_load(fs, &n->ptr[slot], (uint8_t)(lvl - 1));
-            if (!c) return FH_ECORRUPT;
+            if (!c) { DBG_VAL("FHFS", "ECORRUPT at line", __LINE__); return FH_ECORRUPT; }
             n->kid[slot] = c;
         }
         n = c;
@@ -821,7 +821,7 @@ static int dir_find(fhfs_t *fs, fhfs_inode_t *dir, const char *name, uint32_t nl
         uint32_t off = 0;
         while (off < BLK) {
             fh_dent_t *e = (fh_dent_t *)(void *)(h->buf + off);
-            if (e->reclen < DENT_HDR || (e->reclen & 7) || off + e->reclen > BLK) return FH_ECORRUPT;
+            if (e->reclen < DENT_HDR || (e->reclen & 7) || off + e->reclen > BLK) { DBG_VAL("FHFS", "ECORRUPT at line", __LINE__); return FH_ECORRUPT; }
             if (e->ino && e->namelen == nlen && fh_cmp(e->name, name, nlen) == 0) {
                 if (ino) *ino = e->ino;
                 if (type) *type = e->type;
@@ -847,7 +847,7 @@ static int dir_add(fhfs_t *fs, fhfs_inode_t *dir, const char *name, uint32_t nle
         uint32_t off = 0;
         while (off < BLK) {
             fh_dent_t *e = (fh_dent_t *)(void *)(h->buf + off);
-            if (e->reclen < DENT_HDR || (e->reclen & 7) || off + e->reclen > BLK) return FH_ECORRUPT;
+            if (e->reclen < DENT_HDR || (e->reclen & 7) || off + e->reclen > BLK) { DBG_VAL("FHFS", "ECORRUPT at line", __LINE__); return FH_ECORRUPT; }
             uint32_t actual = e->ino ? dent_need(e->namelen) : 0;
             if (e->reclen - actual >= need) {
                 fh_dent_t *ne = e;
@@ -876,7 +876,7 @@ static int dir_remove(fhfs_t *fs, fhfs_inode_t *dir, const char *name, uint32_t 
         uint32_t off = 0, prev = 0xFFFFFFFFu;
         while (off < BLK) {
             fh_dent_t *e = (fh_dent_t *)(void *)(h->buf + off);
-            if (e->reclen < DENT_HDR || (e->reclen & 7) || off + e->reclen > BLK) return FH_ECORRUPT;
+            if (e->reclen < DENT_HDR || (e->reclen & 7) || off + e->reclen > BLK) { DBG_VAL("FHFS", "ECORRUPT at line", __LINE__); return FH_ECORRUPT; }
             if (e->ino && e->namelen == nlen && fh_cmp(e->name, name, nlen) == 0) {
                 e->ino = 0;
                 if (prev != 0xFFFFFFFFu) {
@@ -900,7 +900,7 @@ static int dir_nth(fhfs_t *fs, fhfs_inode_t *dir, uint32_t index, char *name, si
         uint32_t off = 0;
         while (off < BLK) {
             fh_dent_t *e = (fh_dent_t *)(void *)(h->buf + off);
-            if (e->reclen < DENT_HDR || (e->reclen & 7) || off + e->reclen > BLK) return FH_ECORRUPT;
+            if (e->reclen < DENT_HDR || (e->reclen & 7) || off + e->reclen > BLK) { DBG_VAL("FHFS", "ECORRUPT at line", __LINE__); return FH_ECORRUPT; }
             if (e->ino) {
                 if (seen == index) {
                     uint32_t n = e->namelen; if (n + 1 > name_sz) n = (uint32_t)name_sz - 1;
@@ -992,7 +992,7 @@ static int xa_set_int(fhfs_t *fs, fhfs_inode_t *ip, const char *name, const void
     if (r) { kfree(blk); return r; }
     uint32_t vl, vo, end;
     int e = xa_find(blk, name, nl, &vl, &vo, &end);
-    if (e == -2) { kfree(blk); return FH_ECORRUPT; }
+    if (e == -2) { kfree(blk); { DBG_VAL("FHFS", "ECORRUPT at line", __LINE__); return FH_ECORRUPT; } }
     if (e >= 0 && (flags & 1)) { kfree(blk); return FH_EEXIST; }       
     if (e < 0 && (flags & 2)) { kfree(blk); return FH_ENODATA; }       
     if (e >= 0) {                                                     
@@ -1255,7 +1255,7 @@ static int fh_lookup_l(fhfs_t *fs, fhfs_inode_t *dir, const char *name, const fh
     uint64_t ino; r = dir_find(fs, dir, name, nl, &ino, NULL); if (r) return r;
     int e; fhfs_inode_t *ip = fh_iget(fs, ino, &e);
     if (!ip) return e;
-    if (ip->d.mode == 0) { fh_iput_l(ip); return FH_ECORRUPT; }
+    if (ip->d.mode == 0) { fh_iput_l(ip); { DBG_VAL("FHFS", "ECORRUPT at line", __LINE__); return FH_ECORRUPT; } }
     *out = ip; return FH_OK;
 }
 
@@ -1668,7 +1668,7 @@ static int scan_inode_leaf(fhfs_t *fs, const fh_bp_t *bp, uint64_t leaf, fh_scan
 
 static int scan_walk(fhfs_t *fs, const fh_bp_t *bp, uint32_t level, uint64_t base, bool inode_tree, fh_scan_t *sc) {
     if (!bp->blk) return FH_OK;
-    if (bp->blk < fs->data_start || bp->blk + bp_nblk(bp) > fs->data_end) return FH_ECORRUPT;
+    if (bp->blk < fs->data_start || bp->blk + bp_nblk(bp) > fs->data_end) { DBG_VAL("FHFS", "ECORRUPT at line", __LINE__); return FH_ECORRUPT; }
     { int vr = scan_ref(fs, bp, sc); if (vr) return vr; }
     if (level == 0) return inode_tree ? scan_inode_leaf(fs, bp, base, sc) : FH_OK;
     uint8_t *node = (uint8_t *)kmalloc(BLK); if (!node) return FH_ENOMEM;
@@ -1887,13 +1887,17 @@ int fhfs_link(fhfs_inode_t *dir, const char *name, fhfs_inode_t *t, const fhfs_c
     int r; LOCKED(dir, fh_link_l(dir->fs, dir, name, t, cr)); return r;
 }
 int fhfs_unlink(fhfs_inode_t *dir, const char *name, const fhfs_cred_t *cr) {
-    int r; LOCKED(dir, fh_unlink_l(dir->fs, dir, name, cr, false)); return r;
+    int r; LOCKED(dir, fh_unlink_l(dir->fs, dir, name, cr, false));
+    if (r) { dbg_puts("[FHFS] unlink '"); dbg_puts(name); dbg_puts("' failed, fh err "); DBG_RC("FHFS", "unlink rc", r); }
+    return r;
 }
 int fhfs_rmdir(fhfs_inode_t *dir, const char *name, const fhfs_cred_t *cr) {
     int r; LOCKED(dir, fh_unlink_l(dir->fs, dir, name, cr, true)); return r;
 }
 int fhfs_rename(fhfs_inode_t *od, const char *on, fhfs_inode_t *nd, const char *nn, const fhfs_cred_t *cr) {
-    int r; LOCKED(od, fh_rename_l(od->fs, od, on, nd, nn, cr)); return r;
+    int r; LOCKED(od, fh_rename_l(od->fs, od, on, nd, nn, cr));
+    if (r) { dbg_puts("[FHFS] rename '"); dbg_puts(on); dbg_puts("' failed, fh err "); DBG_RC("FHFS", "rename rc", r); }
+    return r;
 }
 int64_t fhfs_read(fhfs_inode_t *ip, uint64_t off, uint64_t len, void *buf) {
     int64_t r; fhfs_t *fs = ip->fs; fh_lock(fs);
@@ -2192,7 +2196,7 @@ static int fh_to_vfs(int e) {
         case FH_ERANGE: return VFS_ERR_RANGE;   case FH_ENODATA: return VFS_ERR_NODATA;
         case FH_EMLINK: return VFS_ERR_MLINK;   case FH_E2BIG: return VFS_ERR_2BIG;
         case FH_ECORRUPT: return VFS_ERR_CORRUPT;
-        default: return VFS_ERR_IO;
+        default: DBG_RC("FHFS", "fh_to_vfs: unmapped error", e); return VFS_ERR_IO;
     }
 }
 
