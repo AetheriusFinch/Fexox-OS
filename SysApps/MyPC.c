@@ -24,6 +24,8 @@
 #define FX_SYS_DISPLAY_GET     530
 #define FX_SYS_MOUNT_INFO      534
 #define FX_SYS_IMAGE_LOAD      535
+#define FX_SYS_LAUNCH_ELF      536   /* run an .elf */
+#define FX_SYS_DESKTOP_SHORTCUT 537  /* put its icon on the desktop */
 
 typedef struct {
     uint64_t phys_addr, virt_addr;
@@ -41,8 +43,11 @@ typedef struct {
 typedef struct { uint64_t pixels; uint32_t cap_w, cap_h, out_w, out_h; } fx_imgreq_t;
 
 /* ---- layout ---- */
-#define WIN_W       640
-#define WIN_H       420
+#define WIN_W_DEF   640                 /* size the window is created with */
+#define WIN_H_DEF   420
+static int g_w = WIN_W_DEF, g_h = WIN_H_DEF;   /* current client size: the window can be resized */
+#define WIN_W       g_w
+#define WIN_H       g_h
 #define TITLEBAR_H  28
 #define BAR_H       34
 #define CELL_W      104
@@ -101,9 +106,16 @@ static void frame_rect(int x, int y, int w, int h, uint32_t rgb) {
 static void draw_char(int x, int y, char c, int scale, uint32_t rgb) {
     if (c < 0x20 || c > 0x7E) return;
     const unsigned char *gl = g_font8x8[c - 0x20];
-    for (int row = 0; row < 8; row++)
-        for (int col = 0; col < 8; col++)
-            if ((gl[row] >> col) & 1) fill_rect(x + col * scale, y + row * scale, scale, scale, rgb);
+    for (int row = 0; row < 8; row++) {                    /* one fill per run of set pixels, not per pixel */
+        unsigned bits = gl[row];
+        int col = 0;
+        while (col < 8) {
+            if (!((bits >> col) & 1u)) { col++; continue; }
+            int start = col;
+            while (col < 8 && ((bits >> col) & 1u)) col++;
+            fill_rect(x + start * scale, y + row * scale, (col - start) * scale, scale, rgb);
+        }
+    }
 }
 static int text_w(const char *s, int scale) { return (int)strlen(s) * 8 * scale; }
 static void draw_text(int x, int y, const char *s, int scale, uint32_t rgb) {
@@ -244,7 +256,32 @@ static int hit_entry(int lx, int ly) {
 
 /* ---- popups ---- */
 static bool g_menu_open; static int g_menu_x, g_menu_y, g_menu_hot = -1;
-static const char *const k_menu[3] = { "New folder", "New file", "Refresh" };
+static const char *const k_menu_bg[3]  = { "New folder", "New file", "Refresh" };
+static const char *const k_menu_elf[2] = { "Open", "Create shortcut" };
+static int g_menu_kind;                      /* 0 = empty area, 1 = an .elf file */
+static int g_menu_n = 3;                     /* items in the open menu */
+static int g_menu_entry = -1;                /* entry the .elf menu belongs to */
+static char g_note[64]; static int g_note_ttl;   /* short status message at the bottom */
+static bool is_elf_name(const char *n) {
+    size_t l = strlen(n);
+    return l > 4 && strcasecmp(n + l - 4, ".elf") == 0;
+}
+static void set_note(const char *t) { snprintf(g_note, sizeof g_note, "%s", t); g_note_ttl = 250; }
+static void launch_elf(const entry_t *e) {
+    long r = syscall(FX_SYS_LAUNCH_ELF, e->target);
+    if (r < 0) { char m[64]; snprintf(m, sizeof m, "Cannot start: %s", strerror(errno)); set_note(m); }
+}
+static void make_shortcut(const entry_t *e) {
+    char title[48];
+    size_t l = strlen(e->name);
+    if (is_elf_name(e->name)) l -= 4;
+    if (l >= sizeof title) l = sizeof title - 1;
+    memcpy(title, e->name, l); title[l] = 0;
+    long r = syscall(FX_SYS_DESKTOP_SHORTCUT, e->target, title);
+    if (r == 0)      set_note("Shortcut added to the desktop");
+    else if (r == 1) set_note("Already on the desktop");
+    else { char m[64]; snprintf(m, sizeof m, "Shortcut failed: %s", strerror(errno)); set_note(m); }
+}
 #define MENU_W 150
 #define MENU_ITEM_H 26
 static bool g_dlg_open; static int g_dlg_kind;            /* 0 folder, 1 file */
@@ -293,12 +330,18 @@ static void draw_all(int lx, int ly) {
     }
     /* context menu */
     if (g_menu_open) {
-        fill_rect(g_menu_x, g_menu_y, MENU_W, MENU_ITEM_H * 3 + 4, C_MENU);
-        frame_rect(g_menu_x, g_menu_y, MENU_W, MENU_ITEM_H * 3 + 4, C_MENU_BD);
-        for (int i = 0; i < 3; i++) {
+        const char *const *labels = g_menu_kind == 1 ? k_menu_elf : k_menu_bg;
+        fill_rect(g_menu_x, g_menu_y, MENU_W, MENU_ITEM_H * g_menu_n + 4, C_MENU);
+        frame_rect(g_menu_x, g_menu_y, MENU_W, MENU_ITEM_H * g_menu_n + 4, C_MENU_BD);
+        for (int i = 0; i < g_menu_n; i++) {
             if (i == g_menu_hot) fill_rect(g_menu_x + 2, g_menu_y + 2 + i * MENU_ITEM_H, MENU_W - 4, MENU_ITEM_H, C_HOVER);
-            draw_text(g_menu_x + 12, g_menu_y + 2 + i * MENU_ITEM_H + 9, k_menu[i], 1, C_TEXT);
+            draw_text(g_menu_x + 12, g_menu_y + 2 + i * MENU_ITEM_H + 9, labels[i], 1, C_TEXT);
         }
+    }
+    if (g_note_ttl > 0 && g_note[0]) {                         /* status message */
+        int nw = text_w(g_note, 1) + 20, ny = WIN_H - 28;
+        fill_rect(8, ny, nw, 22, C_DLG); frame_rect(8, ny, nw, 22, C_MENU_BD);
+        draw_text(18, ny + 7, g_note, 1, C_TEXT);
     }
     /* name dialog */
     if (g_dlg_open) {
@@ -343,18 +386,31 @@ static void click(int lx, int ly, bool right) {
     }
     if (g_menu_open) {
         g_menu_open = false;
-        if (lx >= g_menu_x && lx < g_menu_x + MENU_W && ly >= g_menu_y + 2 && ly < g_menu_y + 2 + MENU_ITEM_H * 3) {
+        if (lx >= g_menu_x && lx < g_menu_x + MENU_W && ly >= g_menu_y + 2 && ly < g_menu_y + 2 + MENU_ITEM_H * g_menu_n) {
             int it = (ly - g_menu_y - 2) / MENU_ITEM_H;
-            if (it == 0 && g_path[0]) open_dialog(0);
-            else if (it == 1 && g_path[0]) open_dialog(1);
-            else if (it == 2) reload();
+            if (g_menu_kind == 1) {
+                if (g_menu_entry >= 0 && g_menu_entry < g_n && g_ent[g_menu_entry].kind == K_FILE) {
+                    if (it == 0) launch_elf(&g_ent[g_menu_entry]);
+                    else if (it == 1) make_shortcut(&g_ent[g_menu_entry]);
+                }
+            } else {
+                if (it == 0 && g_path[0]) open_dialog(0);
+                else if (it == 1 && g_path[0]) open_dialog(1);
+                else if (it == 2) reload();
+            }
         }
         return;
     }
     if (right) {
+        int ri = ly >= BAR_H ? hit_entry(lx, ly) : -1;
+        if (ri >= 0 && g_ent[ri].kind == K_FILE && is_elf_name(g_ent[ri].name)) {
+            g_menu_kind = 1; g_menu_n = 2; g_menu_entry = ri; g_sel = ri;
+        } else {
+            g_menu_kind = 0; g_menu_n = 3; g_menu_entry = -1;
+        }
         g_menu_open = true; g_menu_hot = -1;
         g_menu_x = lx + MENU_W > WIN_W ? WIN_W - MENU_W - 2 : lx;
-        g_menu_y = ly + MENU_ITEM_H * 3 + 4 > WIN_H ? WIN_H - MENU_ITEM_H * 3 - 6 : ly;
+        g_menu_y = ly + MENU_ITEM_H * g_menu_n + 4 > WIN_H ? WIN_H - MENU_ITEM_H * g_menu_n - 6 : ly;
         return;
     }
     if (ly < BAR_H) {
@@ -377,6 +433,7 @@ static void click(int lx, int ly, bool right) {
     const entry_t *e = &g_ent[i];
     if (e->kind == K_DIR || e->kind == K_DRIVE) open_path(e->target);
     else if (e->kind == K_UP) open_path(e->target);
+    else if (e->kind == K_FILE && is_elf_name(e->name)) launch_elf(e);
 }
 
 #ifdef MYPC_TEST
@@ -385,9 +442,10 @@ extern int mypc_test_hook(void);
 
 int main(void) {
     const char title[] = "My Computer";
-    long win = syscall(FX_SYS_WIN_CREATE, title, (long)strlen(title), (long)WIN_W, (long)(WIN_H + TITLEBAR_H));
+    long win = syscall(FX_SYS_WIN_CREATE, title, (long)strlen(title), (long)WIN_W_DEF, (long)(WIN_H_DEF + TITLEBAR_H));
     if (win < 0) { printf("[mypc] cannot create window\n"); return 1; }
     if (syscall(FX_SYS_WIN_GET_RECT, win, &g_rect) < 0) return 1;
+    if (g_rect.w && g_rect.h) { g_w = (int)g_rect.w; g_h = (int)g_rect.h; }
     if (syscall(FX_SYS_GET_FRAMEBUFFER, &g_fb) < 0 || g_fb.mode != 1 || g_fb.bpp != 32) {
         printf("[mypc] need a 32-bit linear framebuffer\n");
         return 1;
@@ -409,6 +467,12 @@ int main(void) {
     for (;;) {
         if (syscall(FX_SYS_WIN_GET_RECT, win, &g_rect) < 0) break;            /* window closed */
         bool dirty = false;
+        if (g_rect.w && g_rect.h && ((int)g_rect.w != g_w || (int)g_rect.h != g_h)) {      /* window was resized */
+            g_w = (int)g_rect.w; g_h = (int)g_rect.h;
+            int mx = total_rows() - rows_visible(); if (mx < 0) mx = 0;
+            if (g_scroll > mx) g_scroll = mx;
+            dirty = true;
+        }
         if (g_rect.x != last_x || g_rect.y != last_y || g_rect.redraw_gen != last_gen) {
             last_x = g_rect.x; last_y = g_rect.y; last_gen = g_rect.redraw_gen; dirty = true;
         }
@@ -430,6 +494,7 @@ int main(void) {
             } else if (ch == 8 || ch == 127) { if (g_path[0]) { char par[PATH_MAX_]; if (!strcmp(g_path, "/")) par[0] = 0; else parent_path(g_path, par, sizeof par); open_path(par); dirty = true; } }
             else if (ch == 27) { g_menu_open = false; dirty = true; }
         }
+        if (g_note_ttl > 0 && --g_note_ttl == 0) dirty = true;
         fx_input_t in;
         if (syscall(FX_SYS_INPUT_POLL, &in) == 0) {
             lx = in.x - g_rect.x; ly = in.y - g_rect.y;
@@ -438,7 +503,7 @@ int main(void) {
             int h = (inside && !g_menu_open && !g_dlg_open) ? hit_entry(lx, ly) : -1;
             if (h != g_hover) { g_hover = h; dirty = true; }
             if (g_menu_open && inside) {
-                int hot = (lx >= g_menu_x && lx < g_menu_x + MENU_W && ly >= g_menu_y + 2 && ly < g_menu_y + 2 + MENU_ITEM_H * 3) ? (ly - g_menu_y - 2) / MENU_ITEM_H : -1;
+                int hot = (lx >= g_menu_x && lx < g_menu_x + MENU_W && ly >= g_menu_y + 2 && ly < g_menu_y + 2 + MENU_ITEM_H * g_menu_n) ? (ly - g_menu_y - 2) / MENU_ITEM_H : -1;
                 if (hot != g_menu_hot) { g_menu_hot = hot; dirty = true; }
             }
             if (inside && ((l && !prev_l) || (r && !prev_r))) { click(lx, ly, r && !prev_r); dirty = true; }

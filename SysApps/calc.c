@@ -52,6 +52,7 @@ typedef struct { uint32_t version, generation, width, height, phys_w, phys_h, ma
 #define C_PRESS_ADD 40                                   
 
 static fx_fb_t   g_fb;
+static int       g_w = WIN_W, g_h = WIN_H;     /* current client size (window is resizable) */
 static fx_rect_t g_rect;
 
                                                                                 
@@ -72,8 +73,8 @@ static uint32_t lighten(uint32_t rgb, int add) {
 static void fill_rect(int x, int y, int w, int h, uint32_t rgb) {
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
-    if (x + w > WIN_W) w = WIN_W - x;
-    if (y + h > WIN_H) h = WIN_H - y;
+    if (x + w > g_w) w = g_w - x;
+    if (y + h > g_h) h = g_h - y;
     if (w <= 0 || h <= 0) return;
 
     uint32_t px = native(rgb);
@@ -94,10 +95,16 @@ static void fill_rect(int x, int y, int w, int h, uint32_t rgb) {
 static void draw_char(int x, int y, char c, int scale, uint32_t rgb) {
     if (c < 0x20 || c > 0x7E) return;
     const unsigned char *gl = g_font8x8[c - 0x20];
-    for (int row = 0; row < 8; row++)
-        for (int col = 0; col < 8; col++)
-            if ((gl[row] >> col) & 1)
-                fill_rect(x + col * scale, y + row * scale, scale, scale, rgb);
+    for (int row = 0; row < 8; row++) {                    /* one fill per run of set pixels, not per pixel */
+        unsigned bits = gl[row];
+        int col = 0;
+        while (col < 8) {
+            if (!((bits >> col) & 1u)) { col++; continue; }
+            int start = col;
+            while (col < 8 && ((bits >> col) & 1u)) col++;
+            fill_rect(x + start * scale, y + row * scale, (col - start) * scale, scale, rgb);
+        }
+    }
 }
 
 static int text_w(const char *s, int scale) { return (int)strlen(s) * 8 * scale; }
@@ -205,8 +212,8 @@ static const btn_t BTNS[] = {
 #define NBTN ((int)(sizeof(BTNS) / sizeof(BTNS[0])))
 
 static void btn_rect(const btn_t *b, int *x, int *y, int *w, int *h) {
-    int cw = (WIN_W - 2 * MARGIN - (COLS - 1) * GAP) / COLS;
-    int ch = (WIN_H - DISP_H - 2 * MARGIN - (ROWS - 1) * GAP) / ROWS;
+    int cw = (g_w - 2 * MARGIN - (COLS - 1) * GAP) / COLS; if (cw < 8) cw = 8;
+    int ch = (g_h - DISP_H - 2 * MARGIN - (ROWS - 1) * GAP) / ROWS; if (ch < 8) ch = 8;
     *x = MARGIN + b->col * (cw + GAP);
     *y = DISP_H + MARGIN + b->row * (ch + GAP);
     *w = b->cs * cw + (b->cs - 1) * GAP;
@@ -224,7 +231,7 @@ static int hit_test(int lx, int ly) {
 
                                                                                 
 static void draw_display(void) {
-    fill_rect(0, 0, WIN_W, DISP_H, C_DISPLAY);
+    fill_rect(0, 0, g_w, DISP_H, C_DISPLAY);
 
     char main_txt[40], sub[48] = "";
     if (g_error)        snprintf(main_txt, sizeof main_txt, "Error");
@@ -236,10 +243,10 @@ static void draw_display(void) {
         format_number(g_acc, a, sizeof a);
         snprintf(sub, sizeof sub, "%s %c", a, g_op);
     }
-    if (sub[0]) draw_text(WIN_W - MARGIN - text_w(sub, 1), 10, sub, 1, C_SUBTEXT);
+    if (sub[0]) draw_text(g_w - MARGIN - text_w(sub, 1), 10, sub, 1, C_SUBTEXT);
 
-    int scale = (text_w(main_txt, 3) <= WIN_W - 2 * MARGIN) ? 3 : 2;
-    draw_text(WIN_W - MARGIN - text_w(main_txt, scale), DISP_H - 16 - 8 * scale, main_txt, scale, C_TEXT);
+    int scale = (text_w(main_txt, 3) <= g_w - 2 * MARGIN) ? 3 : 2;
+    draw_text(g_w - MARGIN - text_w(main_txt, scale), DISP_H - 16 - 8 * scale, main_txt, scale, C_TEXT);
 }
 
 static void draw_button(int i, int hover, int pressed) {
@@ -262,7 +269,7 @@ static void draw_button(int i, int hover, int pressed) {
 }
 
 static void draw_all(int hover, int pressed) {
-    fill_rect(0, 0, WIN_W, WIN_H, C_BG);
+    fill_rect(0, 0, g_w, g_h, C_BG);
     draw_display();
     for (int i = 0; i < NBTN; i++) draw_button(i, hover, pressed);
 }
@@ -283,6 +290,7 @@ int main(void) {
     if (win < 0) { printf("[calc] cannot create window\n"); return 1; }
 
     if (syscall(FX_SYS_WIN_GET_RECT, win, &g_rect) < 0) return 1;
+    if (g_rect.w && g_rect.h) { g_w = (int)g_rect.w; g_h = (int)g_rect.h; }
     if (syscall(FX_SYS_GET_FRAMEBUFFER, &g_fb) < 0 || g_fb.mode != 1 || g_fb.bpp != 32) {
         printf("[calc] need a 32-bit linear framebuffer\n");
         return 1;
@@ -305,6 +313,10 @@ int main(void) {
             g_fb.width = di.width; g_fb.height = di.height;
             dirty = true;
         }
+        if ((int)g_rect.w != g_w || (int)g_rect.h != g_h) {            /* window was resized */
+            if (g_rect.w && g_rect.h) { g_w = (int)g_rect.w; g_h = (int)g_rect.h; }
+            dirty = true;
+        }
         if (g_rect.x != last_x || g_rect.y != last_y || g_rect.redraw_gen != last_gen) {
             last_x = g_rect.x; last_y = g_rect.y; last_gen = g_rect.redraw_gen;
             dirty = true;                                                                             
@@ -322,7 +334,7 @@ int main(void) {
         fx_input_t in;
         if (syscall(FX_SYS_INPUT_POLL, &in) == 0) {
             int lx = in.x - g_rect.x, ly = in.y - g_rect.y;
-            bool inside = lx >= 0 && ly >= 0 && lx < WIN_W && ly < WIN_H;
+            bool inside = lx >= 0 && ly >= 0 && lx < g_w && ly < g_h;
             bool lmb = (in.buttons & 1) != 0;
 
             int h = inside ? hit_test(lx, ly) : -1;

@@ -196,9 +196,15 @@ static void set_clip(const sc_win_rect_t *r) {
     if (g_clip_y1 > (int32_t)g_fb.height) g_clip_y1 = (int32_t)g_fb.height;
 }
 
-static void fill_rect(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t c) {
-    for (int32_t yy = y; yy < y + h; yy++)
-        for (int32_t xx = x; xx < x + w; xx++) put_px(xx, yy, c);
+static void fill_rect(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t c) {   /* clip once, then write rows */
+    int32_t x0 = x < g_clip_x0 ? g_clip_x0 : x, y0 = y < g_clip_y0 ? g_clip_y0 : y;
+    int32_t x1 = (x + w) > g_clip_x1 ? g_clip_x1 : (x + w), y1 = (y + h) > g_clip_y1 ? g_clip_y1 : (y + h);
+    if (x0 >= x1 || y0 >= y1) return;
+    for (int32_t yy = y0; yy < y1; yy++) {
+        uint8_t *p = g_fb_base + (size_t)yy * g_fb.pitch + (size_t)x0 * g_bpp_bytes;
+        if (g_bpp_bytes == 4) { volatile uint32_t *q = (volatile uint32_t *)p; for (int32_t n = x1 - x0; n > 0; n--) *q++ = c; }
+        else for (int32_t xx = x0; xx < x1; xx++, p += g_bpp_bytes) { p[0] = (uint8_t)c; p[1] = (uint8_t)(c >> 8); p[2] = (uint8_t)(c >> 16); }
+    }
 }
 
 static void draw_char(int32_t x, int32_t y, char ch, uint32_t fg) {
@@ -388,6 +394,7 @@ void syslogs_main(void) {
     add_msg("[SYSLOGS] v2 started, streaming kernel log (same as QEMU serial)...", COL_OK);
     layout(&rect);
     int32_t last_x = rect.x, last_y = rect.y;
+    uint32_t last_w = rect.w, last_h = rect.h, last_gen = rect.redraw_gen;
     redraw(&rect);
 
     slg_input_t in;
@@ -396,7 +403,9 @@ void syslogs_main(void) {
 
     for (;;) {
         if (raw_syscall(SLG_SYS_WIN_RECT, win_id, (long)(uintptr_t)&rect, 0, 0, 0) != 0) sys_exit(0);
-        if (rect.x != last_x || rect.y != last_y) { last_x = rect.x; last_y = rect.y; g_dirty = true; }
+        if (rect.x != last_x || rect.y != last_y || rect.w != last_w || rect.h != last_h || rect.redraw_gen != last_gen) {
+            last_x = rect.x; last_y = rect.y; last_w = rect.w; last_h = rect.h; last_gen = rect.redraw_gen; g_dirty = true;   /* moved / resized */
+        }
 
          
         bool got_data = false;

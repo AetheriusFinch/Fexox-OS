@@ -145,10 +145,20 @@ static void put_pixel(int x, int y, u8 r, u8 g, u8 b) {
     else if (g_fb.bpp == 16) *(u16 *)p = (u16)native;
 }
 
-static void fill_rect(int x, int y, int w, int h, u8 r, u8 g, u8 b) {
-    for (int j = 0; j < h; j++)
-        for (int i = 0; i < w; i++)
-            put_pixel(x + i, y + j, r, g, b);
+static void fill_rect(int x, int y, int w, int h, u8 r, u8 g, u8 b) {      /* clip once, native colour once, then rows */
+    int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    int x1 = (x + w) > (int)g_fb.width ? (int)g_fb.width : x + w, y1 = (y + h) > (int)g_fb.height ? (int)g_fb.height : y + h;
+    if (x0 >= x1 || y0 >= y1) return;
+    u32 native = ((u32)r << g_fb.r_shift) | ((u32)g << g_fb.g_shift) | ((u32)b << g_fb.b_shift);
+    unsigned bpp = g_fb.bpp / 8;
+    for (int j = y0; j < y1; j++) {
+        u8 *p = (u8 *)(size_t_)g_fb.virt_addr + (size_t_)j * g_fb.pitch + (size_t_)x0 * bpp;
+        if (bpp == 4) { u32 *q = (u32 *)p; for (int n = x1 - x0; n > 0; n--) *q++ = native; }
+        else for (int i = x0; i < x1; i++, p += bpp) {
+            if (bpp == 3) { p[0] = (u8)native; p[1] = (u8)(native >> 8); p[2] = (u8)(native >> 16); }
+            else if (bpp == 2) *(u16 *)p = (u16)native;
+        }
+    }
 }
 
 static void draw_rect_border(int x, int y, int w, int h, u8 r, u8 g, u8 b) {

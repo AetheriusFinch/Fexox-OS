@@ -58,14 +58,29 @@ static int32_t col_o1[FDD_MAX_COLS];     /* u1 * step_u */
 static uint8_t col_w[FDD_MAX_COLS];      /* 0..255 weight of u1 */
 
 /* ----------------------------- small helpers ------------------------------ */
+/* non-temporal copy to the framebuffer; the caller issues ONE sfence after the whole blit */
 static void copy_nt(void *dst, const void *src, size_t n) {
     uint64_t *d = (uint64_t *)dst; const uint64_t *s = (const uint64_t *)src;
-    size_t c = n / 8;
-    for (size_t i = 0; i < c; i++) __asm__ volatile ("movnti %1, %0" : "=m"(d[i]) : "r"(s[i]));
-    __asm__ volatile ("sfence" ::: "memory");
+    size_t c = n / 8, i = 0;
+    for (; i + 4 <= c; i += 4) {
+        __asm__ volatile ("movnti %1, %0" : "=m"(d[i])   : "r"(s[i]));
+        __asm__ volatile ("movnti %1, %0" : "=m"(d[i+1]) : "r"(s[i+1]));
+        __asm__ volatile ("movnti %1, %0" : "=m"(d[i+2]) : "r"(s[i+2]));
+        __asm__ volatile ("movnti %1, %0" : "=m"(d[i+3]) : "r"(s[i+3]));
+    }
+    for (; i < c; i++) __asm__ volatile ("movnti %1, %0" : "=m"(d[i]) : "r"(s[i]));
     size_t t = n & 7u;
-    if (t) { uint8_t *db = (uint8_t *)(d + c); const uint8_t *sb = (const uint8_t *)(s + c); for (size_t i = 0; i < t; i++) db[i] = sb[i]; }
+    if (t) { uint8_t *db = (uint8_t *)(d + c); const uint8_t *sb = (const uint8_t *)(s + c); for (size_t k = 0; k < t; k++) db[k] = sb[k]; }
 }
+/* ordinary cached copy (destination is RAM: scratch buffer) */
+static void copy_ram(void *dst, const void *src, size_t n) {
+    uint64_t *d = (uint64_t *)dst; const uint64_t *s = (const uint64_t *)src;
+    size_t c = n / 8;
+    for (size_t i = 0; i < c; i++) d[i] = s[i];
+    size_t t = n & 7u;
+    if (t) { uint8_t *db = (uint8_t *)(d + c); const uint8_t *sb = (const uint8_t *)(s + c); for (size_t k = 0; k < t; k++) db[k] = sb[k]; }
+}
+static inline void fdd_sfence(void) { __asm__ volatile ("sfence" ::: "memory"); }
 
 /* blends 4 byte lanes at once: result = a*(256-w)/256 + b*w/256, w in 0..255 */
 static inline uint32_t blend(uint32_t a, uint32_t b, uint32_t w) {
@@ -171,46 +186,57 @@ static void cursor_default_image(void) {
 /* ------------------------------ scene rendering ---------------------------- */
 /* Renders the destination rectangle [dx0,dx1) x [dy0,dy1) (inside the viewport) of the scaled /
    rotated scene into `dst` (pixel (dx0,dy0) is at `dst`, rows `dstride` bytes apart). */
-static void blit_core(int64_t dx0, int64_t dy0, int64_t dx1, int64_t dy1, uint8_t *dst, size_t dstride) {
+static uint32_t row_a[FDD_MAX_COLS], row_b[FDD_MAX_COLS];   /* horizontally filtered source rows */
+
+/* horizontal filter of one source row over destination columns [dx0,dx1) */
+static void hrow(uint32_t *out, const uint8_t *r, int64_t dx0, int64_t dx1) {
+    for (int64_t dx = dx0; dx < dx1; dx++) {
+        uint32_t c = (uint32_t)(dx - g.vx);
+        uint32_t p00 = *(const uint32_t *)(r + col_o0[c]);
+        uint32_t fu = col_w[c];
+        *out++ = fu ? blend(p00, *(const uint32_t *)(r + col_o1[c]), fu) : p00;
+    }
+}
+
+/* nt = destination is the (slow, write-combined) framebuffer: use non-temporal stores */
+static void blit_core(int64_t dx0, int64_t dy0, int64_t dx1, int64_t dy1, uint8_t *dst, size_t dstride, bool nt) {
     if (g.identity) {
-        for (int64_t y = dy0; y < dy1; y++)
-            copy_nt(dst + (size_t)(y - dy0) * dstride,
-                    g.surf + (uint64_t)y * g.spitch + (uint64_t)dx0 * 4u, (size_t)(dx1 - dx0) * 4u);
+        for (int64_t y = dy0; y < dy1; y++) {
+            void *d = dst + (size_t)(y - dy0) * dstride;
+            const void *s = g.surf + (uint64_t)y * g.spitch + (uint64_t)dx0 * 4u;
+            if (nt) copy_nt(d, s, (size_t)(dx1 - dx0) * 4u); else copy_ram(d, s, (size_t)(dx1 - dx0) * 4u);
+        }
+        if (nt) fdd_sfence();
         return;
     }
     const uint8_t *sb = g.surf + g.base;
     const bool bil = (g.filter == FDD_FILTER_BILINEAR);
+    uint32_t n = (uint32_t)(dx1 - dx0);
+    int64_t ca = -1, cb = -1;                       /* source row indices held in row_a / row_b */
     for (int64_t dy = dy0; dy < dy1; dy++) {
-        uint32_t ry = (uint32_t)(dy - g.vy), fv = 0;
-        int64_t ov0, ov1;
-        if (bil) {
-            int64_t v = (int64_t)(((uint64_t)(2u * ry + 1u) * g.rh * 256u) / (2ull * g.vh)) - 128;
-            if (v < 0) v = 0;
-            uint32_t iv0 = (uint32_t)(v >> 8); fv = (uint32_t)(v & 255);
-            if (iv0 >= g.rh - 1u) { iv0 = g.rh - 1u; fv = 0; }
-            uint32_t iv1 = (iv0 + 1u < g.rh) ? iv0 + 1u : iv0;
-            ov0 = (int64_t)iv0 * g.step_v; ov1 = (int64_t)iv1 * g.step_v;
-        } else {
+        uint32_t ry = (uint32_t)(dy - g.vy);
+        uint32_t *d = (uint32_t *)(dst + (size_t)(dy - dy0) * dstride);
+        if (!bil) {
             uint32_t iv = (uint32_t)(((uint64_t)(2u * ry + 1u) * g.rh) / (2ull * g.vh));
             if (iv >= g.rh) iv = g.rh - 1u;
-            ov0 = ov1 = (int64_t)iv * g.step_v;
+            const uint8_t *r0 = sb + (int64_t)iv * g.step_v;
+            for (int64_t dx = dx0; dx < dx1; dx++, d++) *d = *(const uint32_t *)(r0 + col_o0[dx - g.vx]);
+            continue;
         }
-        uint32_t *d = (uint32_t *)(dst + (size_t)(dy - dy0) * dstride);
-        const uint8_t *r0 = sb + ov0, *r1 = sb + ov1;
-        for (int64_t dx = dx0; dx < dx1; dx++, d++) {
-            uint32_t c = (uint32_t)(dx - g.vx);
-            uint32_t p00 = *(const uint32_t *)(r0 + col_o0[c]);
-            if (!bil) { *d = p00; continue; }
-            uint32_t fu = col_w[c];
-            if (!(fu | fv)) { *d = p00; continue; }
-            uint32_t p10 = *(const uint32_t *)(r0 + col_o1[c]);
-            uint32_t top = fu ? blend(p00, p10, fu) : p00;
-            if (!fv) { *d = top; continue; }
-            uint32_t p01 = *(const uint32_t *)(r1 + col_o0[c]);
-            uint32_t p11 = *(const uint32_t *)(r1 + col_o1[c]);
-            uint32_t bot = fu ? blend(p01, p11, fu) : p01;
-            *d = blend(top, bot, fv);
+        int64_t v = (int64_t)(((uint64_t)(2u * ry + 1u) * g.rh * 256u) / (2ull * g.vh)) - 128;
+        if (v < 0) v = 0;
+        uint32_t iv0 = (uint32_t)(v >> 8), fv = (uint32_t)(v & 255);
+        if (iv0 >= g.rh - 1u) { iv0 = g.rh - 1u; fv = 0; }
+        uint32_t iv1 = (iv0 + 1u < g.rh) ? iv0 + 1u : iv0;
+        /* row cache: moving down by one source row makes the old "bottom" the new "top" */
+        if (ca != (int64_t)iv0) {
+            if (cb == (int64_t)iv0) { for (uint32_t i = 0; i < n; i++) row_a[i] = row_b[i]; }
+            else hrow(row_a, sb + (int64_t)iv0 * g.step_v, dx0, dx1);
+            ca = iv0;
         }
+        if (!fv) { for (uint32_t i = 0; i < n; i++) d[i] = row_a[i]; continue; }
+        if (cb != (int64_t)iv1) { hrow(row_b, sb + (int64_t)iv1 * g.step_v, dx0, dx1); cb = iv1; }
+        for (uint32_t i = 0; i < n; i++) d[i] = blend(row_a[i], row_b[i], fv);
     }
 }
 
@@ -257,7 +283,7 @@ static void paint_rect(int32_t x0, int32_t y0, int32_t x1, int32_t y1, bool with
     int32_t iy1 = y1 < (int32_t)(g.vy + g.vh) ? y1 : (int32_t)(g.vy + g.vh);
     if (ix0 < ix1 && iy0 < iy1)
         blit_core(ix0, iy0, ix1, iy1,
-                  (uint8_t *)cur_tmp + ((size_t)(iy0 - y0) * w + (size_t)(ix0 - x0)) * 4, (size_t)w * 4);
+                  (uint8_t *)cur_tmp + ((size_t)(iy0 - y0) * w + (size_t)(ix0 - x0)) * 4, (size_t)w * 4, false);
     if (with_cursor) {
         int32_t px, py;
         map_point(cur.lx, cur.ly, &px, &py);
@@ -302,7 +328,7 @@ static void cursor_fix(int64_t dx0, int64_t dy0, int64_t dx1, int64_t dy1) {
     int32_t x0, y0, x1, y1;
     if (!cursor_rect(&x0, &y0, &x1, &y1)) return;
     if (dx1 <= x0 || dx0 >= x1 || dy1 <= y0 || dy0 >= y1) return;
-    if (cur.drawn) paint_rect(cur.dx0, cur.dy0, cur.dx1, cur.dy1, false);   /* wipe leftovers */
+    /* the cursor rectangle did not move since it was drawn, so one repaint is enough */
     cur.drawn = false;
     cursor_draw();
 }
@@ -455,25 +481,32 @@ static void emit_logical(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     }
     if (dx0 >= dx1 || dy0 >= dy1) return;
     uint64_t fl = FDD_IRQ_SAVE();
-    blit_core(dx0, dy0, dx1, dy1, g.front + (uint64_t)dy0 * g.ppitch + (uint64_t)dx0 * 4u, g.ppitch);
+    blit_core(dx0, dy0, dx1, dy1, g.front + (uint64_t)dy0 * g.ppitch + (uint64_t)dx0 * 4u, g.ppitch, true);
     cursor_fix(dx0, dy0, dx1, dy1);
     FDD_IRQ_RESTORE(fl);
 }
 
 static inline uint64_t rol64(uint64_t v, int r) { return (v << r) | (v >> (64 - r)); }
 
+#define HM 0xC2B2AE3D27D4EB4Full
 static uint64_t tile_hash(uint32_t tx, uint32_t ty) {
     uint32_t x0 = tx * TILE, y0 = ty * TILE;
     uint32_t w = g.lw - x0; if (w > TILE) w = TILE;
     uint32_t h = g.lh - y0; if (h > TILE) h = TILE;
-    uint64_t a = 0x9E3779B97F4A7C15ull;
+    uint64_t a0 = 0x9E3779B97F4A7C15ull, a1 = a0 + 1, a2 = a0 + 2, a3 = a0 + 3;
     for (uint32_t r = 0; r < h; r++) {
         const uint64_t *p = (const uint64_t *)(g.surf + (uint64_t)(y0 + r) * g.spitch + (uint64_t)x0 * 4u);
-        uint32_t n = w / 2u;
-        for (uint32_t i = 0; i < n; i++) a = rol64((a ^ p[i]) * 0xC2B2AE3D27D4EB4Full, 29);
-        if (w & 1u) a = rol64((a ^ ((const uint32_t *)p)[w - 1u]) * 0xC2B2AE3D27D4EB4Full, 29);
+        uint32_t n = w / 2u, i = 0;
+        for (; i + 4 <= n; i += 4) {
+            a0 = rol64((a0 ^ p[i])   * HM, 29);
+            a1 = rol64((a1 ^ p[i+1]) * HM, 29);
+            a2 = rol64((a2 ^ p[i+2]) * HM, 29);
+            a3 = rol64((a3 ^ p[i+3]) * HM, 29);
+        }
+        for (; i < n; i++) a0 = rol64((a0 ^ p[i]) * HM, 29);
+        if (w & 1u) a1 = rol64((a1 ^ ((const uint32_t *)p)[w - 1u]) * HM, 29);
     }
-    return a;
+    return rol64(a0, 5) ^ rol64(a1, 17) ^ rol64(a2, 31) ^ rol64(a3, 47) ^ ((uint64_t)w << 32 | h);
 }
 
 void fdd_present_rect(int32_t x, int32_t y, uint32_t w, uint32_t h) {

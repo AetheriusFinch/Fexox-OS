@@ -47,6 +47,13 @@ extern uint8_t usb_hid_mouse_buttons(void);
 static png_image_t g_cursor;          
 static int         g_cursor_loaded = 0;
 
+/* resize cursor: UI/resize.png (<= 64x64), shown by the GUI while the pointer is on a window edge.
+   Drawn centred on the pointer (g_cur_ox/oy), only through the FDD cursor overlay. */
+static png_image_t g_cursor_rs;
+static int         g_cursor_rs_loaded = 0;
+static int         g_cursor_shape = 0;
+static int32_t     g_cur_ox = 0, g_cur_oy = 0;
+
 static int32_t g_mouse_x = 100;
 static int32_t g_mouse_y = 100;
 
@@ -141,9 +148,54 @@ static int load_cursor_png(void) {
     return 0;
 }
 
+static int load_resize_png(void) {
+    int fd = vfs_open("UI/resize.png", UI_O_RDONLY);
+    if (fd < 0) fd = vfs_open("/UI/resize.png", UI_O_RDONLY);
+    if (fd < 0) { DBG_MSG("UI", "resize.png not found, edges keep the normal cursor"); return -1; }
+    uint8_t *buf = (uint8_t *)kmalloc(CURSOR_FILE_MAXSZ);
+    if (!buf) { vfs_close(fd); return -1; }
+    size_t total = 0;
+    for (;;) {
+        int64_t got = vfs_read(fd, buf + total, CURSOR_FILE_MAXSZ - total);
+        if (got <= 0) break;
+        total += (size_t)got;
+        if (total >= CURSOR_FILE_MAXSZ) break;
+    }
+    vfs_close(fd);
+    if (total < 8 || buf[0] != 0x89 || buf[1] != 'P' || buf[2] != 'N' || buf[3] != 'G') { kfree(buf); return -1; }
+    int rc = png_decode(buf, total, &g_cursor_rs);
+    kfree(buf);
+    if (rc != PNG_OK || !g_cursor_rs.pixels) return -1;
+    if (g_cursor_rs.width > FDD_CURSOR_MAX || g_cursor_rs.height > FDD_CURSOR_MAX) {
+        DBG_MSG("UI", "resize.png max is 64x64, ignored");
+        kfree(g_cursor_rs.pixels); g_cursor_rs.pixels = NULL;
+        return -1;
+    }
+    DBG_VAL("UI", "resize.png loaded OK, w", g_cursor_rs.width);
+    return 0;
+}
+
+/* 0 = normal arrow, 1 = resize cursor */
+void ui_cursor_set_shape(int shape) {
+    shape = (shape && g_cursor_rs_loaded && fdd_active()) ? 1 : 0;
+    if (shape == g_cursor_shape) return;
+    g_cursor_shape = shape;
+    if (shape) {
+        g_cur_ox = -(int32_t)(g_cursor_rs.width / 2);
+        g_cur_oy = -(int32_t)(g_cursor_rs.height / 2);
+        fdd_cursor_set_image(g_cursor_rs.pixels, g_cursor_rs.width, g_cursor_rs.height);
+    } else {
+        g_cur_ox = g_cur_oy = 0;
+        if (g_cursor_loaded && g_cursor.pixels) fdd_cursor_set_image(g_cursor.pixels, g_cursor.width, g_cursor.height);
+        else                                    fdd_cursor_set_image(NULL, 0, 0);
+    }
+}
+
 int ui_extra_init(void) {
     g_cursor.pixels = NULL;
     if (load_cursor_png() == 0) g_cursor_loaded = 1;
+    g_cursor_rs.pixels = NULL;
+    if (load_resize_png() == 0) g_cursor_rs_loaded = 1;
     /* FexoxDriverDisplay composites the cursor itself (overlay): hand it the image */
     if (fdd_active()) {
         if (g_cursor_loaded && g_cursor.pixels) fdd_cursor_set_image(g_cursor.pixels, g_cursor.width, g_cursor.height);
@@ -356,7 +408,7 @@ void ui_tick(void) {
 
     ui_desktop_handle_mouse(g_mouse_x, g_mouse_y, buttons);
 
-    if (ovl) fdd_cursor_move(g_mouse_x, g_mouse_y);
+    if (ovl) fdd_cursor_move(g_mouse_x + g_cur_ox, g_mouse_y + g_cur_oy);
     else     cursor_draw(g_mouse_x, g_mouse_y);
 
      
