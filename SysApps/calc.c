@@ -7,7 +7,8 @@
 #include <unistd.h>
 #include <math.h>
 
-#include "font8x8.h"                                                                   
+#include "font8x8.h"
+#include "fxui.h"                                                                   
 
                                                                                 
 #define FX_SYS_GET_FRAMEBUFFER 500
@@ -55,6 +56,17 @@ static fx_fb_t   g_fb;
 static int       g_w = WIN_W, g_h = WIN_H;     /* current client size (window is resizable) */
 static fx_rect_t g_rect;
 
+/* ---- window compositor: the app draws into the window's own buffer (window-relative coordinates);
+        if the kernel cannot provide one, it falls back to drawing straight into the shared screen ---- */
+#define FX_SYS_WIN_GET_BUFFER 606
+#define FX_SYS_WIN_PRESENT    607
+typedef struct { uint64_t virt_addr; uint32_t pitch, cap_w, cap_h, reserved; } fx_winbuf_t;
+static fx_winbuf_t g_wb;
+static bool        g_wb_ok;
+static long        g_win = -1;
+static void wb_init(long win) { g_win = win; g_wb_ok = (syscall(FX_SYS_WIN_GET_BUFFER, win, &g_wb) == 0); }
+static void wb_present(int w, int h) { if (g_wb_ok) syscall(FX_SYS_WIN_PRESENT, g_win, 0L, 0L, (long)w, (long)h); }
+
                                                                                 
 static inline uint32_t native(uint32_t rgb) {
     uint32_t r = (rgb >> 16) & 0xFF, g = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
@@ -78,6 +90,15 @@ static void fill_rect(int x, int y, int w, int h, uint32_t rgb) {
     if (w <= 0 || h <= 0) return;
 
     uint32_t px = native(rgb);
+    if (g_wb_ok) {                                              /* window buffer: no clipping against the screen at all */
+        if (x + w > (int)g_wb.cap_w) w = (int)g_wb.cap_w - x;
+        for (int row = 0; row < h; row++) {
+            if (y + row >= (int)g_wb.cap_h) break;
+            volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)(g_wb.virt_addr + (uint64_t)(y + row) * g_wb.pitch + (uint64_t)x * 4u);
+            for (int n = w; n > 0; n--) *p++ = px;
+        }
+        return;
+    }
     for (int row = 0; row < h; row++) {
         int ay = y + row + g_rect.y;
         if (ay < 0 || (uint32_t)ay >= g_fb.height) continue;
@@ -107,9 +128,16 @@ static void draw_char(int x, int y, char c, int scale, uint32_t rgb) {
     }
 }
 
-static int text_w(const char *s, int scale) { return (int)strlen(s) * 8 * scale; }
+/* TrueType (FreeType) when the font is available; scale 1/2/3 = the old 8/16/24 px cell */
+static int fx_px(int scale) { return scale <= 1 ? 13 : scale == 2 ? 18 : 28; }
+static int text_w(const char *s, int scale) {
+    int w = fxui_text_w(fx_px(scale), s);
+    return w >= 0 ? w : (int)strlen(s) * 8 * scale;
+}
 
 static void draw_text(int x, int y, const char *s, int scale, uint32_t rgb) {
+    if (g_wb_ok && fxui_draw((void *)(uintptr_t)g_wb.virt_addr, (int)g_wb.pitch, g_w, g_h, x, y, 8 * scale, fx_px(scale), s, rgb,
+                             g_fb.r_shift, g_fb.g_shift, g_fb.b_shift)) return;
     for (; *s; s++, x += 8 * scale) draw_char(x, y, *s, scale, rgb);
 }
 
@@ -268,7 +296,7 @@ static void draw_button(int i, int hover, int pressed) {
     draw_text(x + (w - text_w(b->label, 2)) / 2, y + (h - 16) / 2, b->label, 2, fg);
 }
 
-static void draw_all(int hover, int pressed) {
+static void draw_all_impl(int hover, int pressed) {
     fill_rect(0, 0, g_w, g_h, C_BG);
     draw_display();
     for (int i = 0; i < NBTN; i++) draw_button(i, hover, pressed);
@@ -284,12 +312,16 @@ static char map_key(char c) {
     return 0;
 }
 
+static void draw_all(int hover, int pressed) { draw_all_impl(hover, pressed); wb_present(g_w, g_h); }
+
 int main(void) {
     const char title[] = "Calculator";
     long win = syscall(FX_SYS_WIN_CREATE, title, (long)strlen(title), (long)WIN_W, (long)(WIN_H + TITLEBAR_H));
     if (win < 0) { printf("[calc] cannot create window\n"); return 1; }
 
     if (syscall(FX_SYS_WIN_GET_RECT, win, &g_rect) < 0) return 1;
+    wb_init(win);
+    fxui_init();
     if (g_rect.w && g_rect.h) { g_w = (int)g_rect.w; g_h = (int)g_rect.h; }
     if (syscall(FX_SYS_GET_FRAMEBUFFER, &g_fb) < 0 || g_fb.mode != 1 || g_fb.bpp != 32) {
         printf("[calc] need a 32-bit linear framebuffer\n");
@@ -307,6 +339,7 @@ int main(void) {
 
     for (;;) {
         if (syscall(FX_SYS_WIN_GET_RECT, win, &g_rect) < 0) break;                           
+        if (!g_rect.w || !g_rect.h) { last_gen = 0xFFFFFFFFu; usleep(30000); continue; }   /* minimized: do not touch the shared surface */
         bool dirty = false;
         if (syscall(FX_SYS_DISPLAY_GET, &di) == 0 && di.generation != last_disp_gen) {   /* resolution / rotation changed */
             last_disp_gen = di.generation;

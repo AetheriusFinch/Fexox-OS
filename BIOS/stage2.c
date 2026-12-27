@@ -205,9 +205,15 @@ static void edid_native(u32 *w, u32 *h) {
     u8 *ed = (u8 *)LOW_EDID;
     memset(ed, 0, 128);
     regs_t r; memset(&r, 0, sizeof r);
-    r.eax = 0x4F15; r.ebx = 1; r.ecx = 0; r.edx = 0; r.edi = LOW_EDID; r.es = 0;
+    r.eax = 0x4F15; r.ebx = 0; r.ecx = 0; r.edx = 0; r.edi = 0; r.es = 0;     /* DDC capabilities */
     bios_int(0x10, &r);
-    if ((r.eax & 0xFFFFu) != 0x004F) return;
+    for (int attempt = 0; attempt < 3; attempt++) {                           /* monitors answer late */
+        memset(&r, 0, sizeof r);
+        r.eax = 0x4F15; r.ebx = 1; r.ecx = 0; r.edx = 0; r.edi = LOW_EDID; r.es = 0;
+        bios_int(0x10, &r);
+        if ((r.eax & 0xFFFFu) == 0x004F) break;
+        if (attempt == 2) return;
+    }
     static const u8 hdr[8] = { 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0 };
     for (int i = 0; i < 8; i++) if (ed[i] != hdr[i]) return;
     { u8 sum = 0; for (int i = 0; i < 128; i++) sum = (u8)(sum + ed[i]); if (sum != 0) return; }
@@ -273,6 +279,7 @@ void stage2_main(u32 boot_drive) {
     if (nm > 0) {
         u32 nat_w, nat_h;
         edid_native(&nat_w, &nat_h);
+        puts_("EDID native: "); put_dec(nat_w); puts_("x"); put_dec(nat_h); puts_("\n");
         for (int attempt = 0; attempt < 3; attempt++) {
             int k = vbe_pick(g_modes, nm, want_w, want_h, nat_w, nat_h, attempt);
             if (k < 0) break;
@@ -281,6 +288,7 @@ void stage2_main(u32 boot_drive) {
             r.eax = 0x4F02; r.ebx = (u32)m->mode | 0x4000u;    
             bios_int(0x10, &r);
             if ((r.eax & 0xFFFFu) == 0x004F) {
+                puts_("VBE mode: "); put_dec(m->w); puts_("x"); put_dec(m->h); puts_("\n");
                 fb.mode = FB_MODE_LINEAR_;
                 fb.width = m->w; fb.height = m->h; fb.pitch = m->pitch;
                 fb.bpp = m->bpp; fb.phys_addr = m->phys;

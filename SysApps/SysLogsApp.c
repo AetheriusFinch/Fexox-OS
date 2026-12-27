@@ -10,6 +10,7 @@
 
 #define SLG_SYS_INPUT_POLL 604
 #define SLG_SYS_KLOG_READ  880
+#define SLG_SYS_TRACE      881      /* per-syscall kernel trace: a1 = 0 read / 1 set, a2 = value; returns the state */
 #define SLG_SYS_EXIT       60
 #define SLG_SYS_YIELD      24
 #define SLG_SYS_NANOSLEEP  35
@@ -294,8 +295,9 @@ static void add_msg(const char *s, uint32_t col) {
 
  
 typedef struct { int32_t x, y, w, h; } btn_t;
-static btn_t B_LOG, B_CLEAR, B_UP, B_DN;
-static bool g_logging = true;    
+static btn_t B_LOG, B_CLEAR, B_TRACE, B_UP, B_DN;
+static bool g_logging = true;
+static bool g_trace   = false;      /* kernel logs every syscall ([SC] syscall nr=...): slow, off by default */    
 
 static bool in_btn(const btn_t *b, int32_t lx, int32_t ly) {
     return lx >= b->x && ly >= b->y && lx < b->x + b->w && ly < b->y + b->h;
@@ -311,6 +313,7 @@ static void draw_btn(const sc_win_rect_t *r, const btn_t *b, const char *label, 
 static void layout(const sc_win_rect_t *r) {
     B_LOG   = (btn_t){ PAD, 4, 104, 22 };
     B_CLEAR = (btn_t){ PAD + 112, 4, 64, 22 };
+    B_TRACE = (btn_t){ PAD + 112 + 72, 4, 112, 22 };
     B_UP    = (btn_t){ (int32_t)r->w - PAD - 2 * 44 - 4, 4, 44, 22 };
     B_DN    = (btn_t){ (int32_t)r->w - PAD - 44, 4, 44, 22 };
     g_cols = ((int32_t)r->w - 2 * PAD) / 8;
@@ -332,6 +335,7 @@ static void redraw(const sc_win_rect_t *r) {
     fill_rect(r->x, r->y, (int32_t)r->w, BAR_H, COL_BAR);
     draw_btn(r, &B_LOG, g_logging ? "Stop Log" : "Log System", g_logging);
     draw_btn(r, &B_CLEAR, "Clear", false);
+    draw_btn(r, &B_TRACE, g_trace ? "SC trace ON" : "SC trace off", g_trace);
     draw_btn(r, &B_UP, "Up", false);
     draw_btn(r, &B_DN, "Dn", false);
 
@@ -392,6 +396,7 @@ void syslogs_main(void) {
     sc_win_rect_t rect;
     if (raw_syscall(SLG_SYS_WIN_RECT, win_id, (long)(uintptr_t)&rect, 0, 0, 0) != 0) sys_exit(0);
     add_msg("[SYSLOGS] v2 started, streaming kernel log (same as QEMU serial)...", COL_OK);
+    g_trace = raw_syscall(SLG_SYS_TRACE, 0, 0, 0, 0, 0) > 0;     /* current state of the kernel switch */
     layout(&rect);
     int32_t last_x = rect.x, last_y = rect.y;
     uint32_t last_w = rect.w, last_h = rect.h, last_gen = rect.redraw_gen;
@@ -436,6 +441,10 @@ void syslogs_main(void) {
                         g_pos = 0;                  
                         g_total = 0; g_cur_len = 0; g_scroll_back = 0;
                     }
+                    g_dirty = true;
+                } else if (in_btn(&B_TRACE, lx, ly)) {
+                    long st = raw_syscall(SLG_SYS_TRACE, 1, g_trace ? 0 : 1, 0, 0, 0);
+                    if (st >= 0) g_trace = st > 0;
                     g_dirty = true;
                 } else if (in_btn(&B_CLEAR, lx, ly)) {
                     g_total = 0; g_cur_len = 0; g_scroll_back = 0; g_dirty = true;

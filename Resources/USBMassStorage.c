@@ -56,6 +56,7 @@ typedef struct {
     uint64_t   sector_count;
     uint32_t   sector_size;
 
+    bool       ignore_residue; /* device reports nonsense residue */
     bool       no_flush;     /* SYNCHRONIZE CACHE not supported by this device */
     blkdev_t   blkdev;
 } usb_msc_dev_t;
@@ -103,6 +104,11 @@ static int msc_command(usb_msc_dev_t *d, const uint8_t *cb, uint8_t cblen,
     if (csw.dCSWSignature != USB_MSC_CSW_SIG || csw.dCSWTag != cbw.dCBWTag) return -22;
     if (csw.bCSWStatus == 1) return -20;    
     if (csw.bCSWStatus != 0) return -21;    
+    /* READ(10)/WRITE(10): a non-zero residue means part of the sectors never arrived */
+    if ((cb[0] == 0x28 || cb[0] == 0x2A) && csw.dCSWDataResidue != 0 && !d->ignore_residue) {
+        DBG_VAL("USBMSC", "short transfer, residue", csw.dCSWDataResidue);
+        return -23;
+    }
     return 0;
 }
 
@@ -144,9 +150,14 @@ static int msc_command_retry(usb_msc_dev_t *d, const uint8_t *cb, uint8_t cblen,
         g_msc_stat.errors++;
         g_msc_stat.last_rc  = r;
         g_msc_stat.last_lba = lba;
-        if (r == -20) msc_request_sense(d);
-        else          msc_reset_recovery(d);
+        if (r == -20)      msc_request_sense(d);
+        else if (r != -23) msc_reset_recovery(d);    /* -23: the protocol is in sync, just retry */
         usb_delay_ms(20u * (uint32_t)(attempt + 1));
+    }
+    if (r == -23) {                 /* every attempt "short": the stick lies, fall back to the status byte */
+        d->ignore_residue = true;
+        DBG_MSG("USBMSC", "residue is unreliable on this device, ignoring it");
+        r = msc_command(d, cb, cblen, data, len, dir_in);
     }
     return r;
 }

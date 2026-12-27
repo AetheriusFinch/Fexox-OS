@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 
 #include "font8x8.h"
+#include "fxui.h"
 
 /* ---- Fexox system calls ---- */
 #define FX_SYS_GET_FRAMEBUFFER 500
@@ -74,12 +75,27 @@ static int g_w = WIN_W_DEF, g_h = WIN_H_DEF;   /* current client size: the windo
 static fx_fb_t   g_fb;
 static fx_rect_t g_rect;
 
+/* ---- window compositor: the app draws into the window's own buffer (window-relative coordinates);
+        if the kernel cannot provide one, it falls back to drawing straight into the shared screen ---- */
+#define FX_SYS_WIN_GET_BUFFER 606
+#define FX_SYS_WIN_PRESENT    607
+typedef struct { uint64_t virt_addr; uint32_t pitch, cap_w, cap_h, reserved; } fx_winbuf_t;
+static fx_winbuf_t g_wb;
+static bool        g_wb_ok;
+static long        g_win = -1;
+static void wb_init(long win) { g_win = win; g_wb_ok = (syscall(FX_SYS_WIN_GET_BUFFER, win, &g_wb) == 0); }
+static void wb_present(int w, int h) { if (g_wb_ok) syscall(FX_SYS_WIN_PRESENT, g_win, 0L, 0L, (long)w, (long)h); }
+
 static inline uint32_t native(uint32_t rgb) {
     return ((rgb >> 16 & 255u) << g_fb.r_shift) | ((rgb >> 8 & 255u) << g_fb.g_shift) | ((rgb & 255u) << g_fb.b_shift);
 }
-static inline volatile uint32_t *pix(int x, int y) {          /* window-relative -> framebuffer */
-    int ax = x + g_rect.x, ay = y + g_rect.y;
+static inline volatile uint32_t *pix(int x, int y) {          /* window-relative pixel address */
     if (x < 0 || y < 0 || x >= WIN_W || y >= WIN_H) return NULL;
+    if (g_wb_ok) {
+        if (x >= (int)g_wb.cap_w || y >= (int)g_wb.cap_h) return NULL;
+        return (volatile uint32_t *)(uintptr_t)(g_wb.virt_addr + (uint64_t)y * g_wb.pitch + (uint64_t)x * 4u);
+    }
+    int ax = x + g_rect.x, ay = y + g_rect.y;
     if (ax < 0 || ay < 0 || (uint32_t)ax >= g_fb.width || (uint32_t)ay >= g_fb.height) return NULL;
     return (volatile uint32_t *)(uintptr_t)(g_fb.virt_addr + (uint64_t)ay * g_fb.pitch + (uint64_t)ax * 4u);
 }
@@ -94,8 +110,8 @@ static void fill_rect(int x, int y, int w, int h, uint32_t rgb) {
         volatile uint32_t *p = pix(x, y + r);
         if (!p) continue;
         int n = w;
-        int ax = x + g_rect.x;
-        if (ax + n > (int)g_fb.width) n = (int)g_fb.width - ax;
+        if (g_wb_ok) { if (x + n > (int)g_wb.cap_w) n = (int)g_wb.cap_w - x; }
+        else { int ax = x + g_rect.x; if (ax + n > (int)g_fb.width) n = (int)g_fb.width - ax; }
         while (n-- > 0) *p++ = px;
     }
 }
@@ -117,8 +133,14 @@ static void draw_char(int x, int y, char c, int scale, uint32_t rgb) {
         }
     }
 }
-static int text_w(const char *s, int scale) { return (int)strlen(s) * 8 * scale; }
+static int fx_px(int scale) { return scale <= 1 ? 13 : scale == 2 ? 18 : 28; }
+static int text_w(const char *s, int scale) {
+    int w = fxui_text_w(fx_px(scale), s);
+    return w >= 0 ? w : (int)strlen(s) * 8 * scale;
+}
 static void draw_text(int x, int y, const char *s, int scale, uint32_t rgb) {
+    if (g_wb_ok && fxui_draw((void *)(uintptr_t)g_wb.virt_addr, (int)g_wb.pitch, g_w, g_h, x, y, 8 * scale, fx_px(scale), s, rgb,
+                             g_fb.r_shift, g_fb.g_shift, g_fb.b_shift)) return;
     for (; *s; s++, x += 8 * scale) draw_char(x, y, *s, scale, rgb);
 }
 static void draw_text_center(int cx, int y, const char *s, int scale, uint32_t rgb) {
@@ -293,7 +315,7 @@ static void trunc_label(const char *s, int maxc, char *out) {
     memcpy(out, s, (size_t)maxc - 2); out[maxc - 2] = '.'; out[maxc - 1] = '.'; out[maxc] = 0;
 }
 
-static void draw_all(int lx, int ly) {
+static void draw_all_impl(int lx, int ly) {
     fill_rect(0, 0, WIN_W, WIN_H, C_BG);
     /* top bar */
     fill_rect(0, 0, WIN_W, BAR_H, C_BAR);
@@ -350,7 +372,7 @@ static void draw_all(int lx, int ly) {
         draw_text(dx + 14, dy + 12, g_dlg_kind == 0 ? "New folder name:" : "New file name:", 1, C_TEXT);
         fill_rect(dx + 14, dy + 32, dw - 28, 24, RGB(255, 255, 255)); frame_rect(dx + 14, dy + 32, dw - 28, 24, C_ACCENT);
         draw_text(dx + 20, dy + 40, g_dlg_text, 1, C_TEXT);
-        fill_rect(dx + 20 + g_dlg_len * 8, dy + 38, 2, 12, C_TEXT);
+        fill_rect(dx + 20 + text_w(g_dlg_text, 1), dy + 38, 2, 12, C_TEXT);     /* text cursor after the typed text */
         if (g_dlg_err[0]) draw_text(dx + 14, dy + 64, g_dlg_err, 1, RGB(200, 40, 40));
         fill_rect(dx + dw - 160, dh + dy - 36, 70, 24, C_BTN);  draw_text_center(dx + dw - 125, dh + dy - 28, "Create", 1, C_TEXT);
         fill_rect(dx + dw - 82, dh + dy - 36, 70, 24, C_BTN);   draw_text_center(dx + dw - 47, dh + dy - 28, "Cancel", 1, C_TEXT);
@@ -440,11 +462,15 @@ static void click(int lx, int ly, bool right) {
 extern int mypc_test_hook(void);
 #endif
 
+static void draw_all(int lx, int ly) { draw_all_impl(lx, ly); wb_present(g_w, g_h); }
+
 int main(void) {
     const char title[] = "My Computer";
     long win = syscall(FX_SYS_WIN_CREATE, title, (long)strlen(title), (long)WIN_W_DEF, (long)(WIN_H_DEF + TITLEBAR_H));
     if (win < 0) { printf("[mypc] cannot create window\n"); return 1; }
     if (syscall(FX_SYS_WIN_GET_RECT, win, &g_rect) < 0) return 1;
+    wb_init(win);
+    fxui_init();
     if (g_rect.w && g_rect.h) { g_w = (int)g_rect.w; g_h = (int)g_rect.h; }
     if (syscall(FX_SYS_GET_FRAMEBUFFER, &g_fb) < 0 || g_fb.mode != 1 || g_fb.bpp != 32) {
         printf("[mypc] need a 32-bit linear framebuffer\n");
@@ -466,6 +492,7 @@ int main(void) {
 
     for (;;) {
         if (syscall(FX_SYS_WIN_GET_RECT, win, &g_rect) < 0) break;            /* window closed */
+        if (!g_rect.w || !g_rect.h) { last_gen = 0xFFFFFFFFu; usleep(30000); continue; }   /* minimized: do not touch the shared surface */
         bool dirty = false;
         if (g_rect.w && g_rect.h && ((int)g_rect.w != g_w || (int)g_rect.h != g_h)) {      /* window was resized */
             g_w = (int)g_rect.w; g_h = (int)g_rect.h;

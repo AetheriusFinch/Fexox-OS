@@ -1016,6 +1016,7 @@ static int app_main(void) {
         sc_win_rect_t rect;
         i64 rr = sys_win_get_rect(g_win_id, &rect);
         if (rr != 0) break;                  
+        if (!rect.w || !rect.h) { last_redraw_gen = 0xFFFFFFFFu; sys_sleep_ms(30); continue; }   /* minimized: do not touch the shared surface */
 
         int geom_changed = first || rect.x != win_x || rect.y != win_y ||
                            (int)rect.w != g_content_w || (int)rect.h != g_content_h;

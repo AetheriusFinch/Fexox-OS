@@ -938,7 +938,7 @@ typedef struct {
 
 static const ui_theme_t g_themes[UI_THEME_COUNT] = {
     /* name           wallpaper              taskbar    menu_btn   app_btn    title bar  text       popup      border     item       hover      item text */
-    { "Fexox",       "nicholas-stankus.jpg", 0xE3E4E9U, 0xD9DADFU, 0xD3D5DCU, 0x2B2D33U, 0x1B1C20U, 0xEDEEF2U, 0xB4B7C0U, 0xFFFFFFU, 0xD3DBEBU, 0x202020U },
+    { "Fexox",       "WallpaperLight.jpg", 0xE3E4E9U, 0xD9DADFU, 0xD3D5DCU, 0x2B2D33U, 0x1B1C20U, 0xEDEEF2U, 0xB4B7C0U, 0xFFFFFFU, 0xD3DBEBU, 0x202020U },
     { "Cosmic-Dark", "Space.jpg",            0x181A20U, 0x23262EU, 0x2A2D37U, 0x1E2026U, 0xE8EAF0U, 0x20232BU, 0x3A3E4AU, 0x2A2D37U, 0x3A4052U, 0xE8EAF0U },
 };
 
@@ -1203,6 +1203,7 @@ typedef struct {
 
 
     uint32_t    redraw_gen;
+    bool        ub_on;                    /* compositor: the app draws into its own buffer (see ui_win_ub_*) */
 } ui_window_t;
 
 static ui_window_t g_windows[UI_MAX_WINDOWS];
@@ -1299,6 +1300,41 @@ void ui_flip_userspace_windows(void) {
 static void ui_win_draw(int id);
 static void ui_win_save_bg(int id, int32_t wx, int32_t wy);
 static void ui_win_restore_bg(int id, int32_t wx, int32_t wy);
+
+/* ---------------------------------------------------------------------------------------------
+ *  Ghost sweep.  User-space windows draw straight into the shared surface.  When the kernel moves,
+ *  resizes, minimizes or closes such a window it puts the saved desktop back under the old rectangle,
+ *  but an app that was interrupted in the middle of a frame (timer tick, or running on another CPU)
+ *  finishes that frame afterwards - at the OLD position and size - and leaves a "ghost" nobody repaints.
+ *  So the clean background of the old rectangle is kept for a few ticks and put back again, outside the
+ *  window's present rectangle, once the app has noticed the new geometry.
+ * --------------------------------------------------------------------------------------------- */
+#define UI_GHOSTS 96
+typedef struct { bool used; int win; int32_t x, y; uint32_t w, h; uint8_t *bg; uint8_t age; } ui_ghost_t;
+static ui_ghost_t g_ghosts[UI_GHOSTS];
+
+/* Takes over win->saved_bg (the clean background of the old rectangle); call right after ui_win_restore_bg(). */
+static void ui_ghost_take(int id, int32_t ox, int32_t oy, uint32_t ow, uint32_t oh) {
+    ui_window_t *win = &g_windows[id];
+    if (win->owner_pid < 0 || win->ub_on) return;                 /* kernel windows are drawn by the kernel; buffer windows never write to the screen */
+    bool covered = false;                                         /* is another window under the old rectangle? */
+    for (int k = 0; k < (int)UI_MAX_WINDOWS; k++) {
+        const ui_window_t *o = &g_windows[k];
+        if (k == id || !o->used || !o->open || o->minimized) continue;
+        if (ox < o->x + (int32_t)o->w && ox + (int32_t)ow > o->x && oy < o->y + (int32_t)o->h && oy + (int32_t)oh > o->y) { covered = true; break; }
+    }
+    for (int i = 0; i < UI_GHOSTS; i++) {
+        if (g_ghosts[i].used) continue;
+        g_ghosts[i].used = true; g_ghosts[i].win = id;
+        g_ghosts[i].x = ox; g_ghosts[i].y = oy; g_ghosts[i].w = ow; g_ghosts[i].h = oh;
+        g_ghosts[i].age = 0;
+        if (covered && win->saved_bg) { g_ghosts[i].bg = win->saved_bg; win->saved_bg = NULL; }   /* needed to bring the other window back */
+        else g_ghosts[i].bg = NULL;                                                              /* free desktop: the wallpaper cache is enough */
+        return;
+    }
+}
+
+static void ui_ghost_tick(void);
 
  
 
@@ -3343,6 +3379,113 @@ static void ui_win_blit_captured(int id, int32_t wx, int32_t wy) {
 
 
 
+/* ---------------------------------------------------------------------------------------------
+ *  Window compositor, step 1: private pixel buffers for user-space windows.
+ *
+ *  A window that asked for a buffer (SYS_WIN_GET_BUFFER) draws into memory of its own, never into the
+ *  shared screen surface, so it can no longer scribble over the desktop, over a window that lies above it
+ *  or over a hidden window.  When the app says "frame done" (SYS_WIN_PRESENT) - and whenever the kernel
+ *  redraws the window - the kernel copies the buffer into the surface, skipping everything that a window
+ *  with a higher slot number covers.  Pitch and capacity of the buffer are fixed for the life of the slot,
+ *  so a resize only changes how much of it is used and the app's mapping never moves.
+ *  Windows that did not ask for a buffer keep the old direct-surface behaviour.
+ * --------------------------------------------------------------------------------------------- */
+#define UI_UB_MAX_BYTES (16u * 1024u * 1024u)
+typedef struct { uint8_t *ptr; uint32_t pitch, cap_w, cap_h; uint64_t bytes; int32_t mapped_pid; } ui_ub_t;
+static ui_ub_t g_ub[UI_MAX_WINDOWS];
+
+typedef struct { uint8_t *ptr; uint32_t pitch, cap_w, cap_h; uint64_t bytes; } ui_ub_info_t;
+
+/* Makes sure slot `id` has its buffer (allocated on first use, recycled between windows of the slot). */
+int ui_win_ub_acquire(int id, ui_ub_info_t *out) {
+    if (id < 0 || id >= (int)UI_MAX_WINDOWS || !out) return -1;
+    ui_window_t *win = &g_windows[id];
+    if (!win->used || !win->open || g_fb.bytes_pp != 4) return -1;
+    ui_ub_t *u = &g_ub[id];
+    if (!u->ptr) {
+        uint32_t cw = g_fb.width < 1024u ? 1024u : (g_fb.width > 4096u ? 4096u : g_fb.width);
+        uint32_t ch = g_fb.height < 768u ? 768u : g_fb.height;
+        uint32_t pitch = cw * 4u, rows = UI_UB_MAX_BYTES / pitch;
+        if (ch > rows) ch = rows;
+        uint64_t bytes = (uint64_t)pitch * ch;
+        uint8_t *p = (uint8_t *)kmalloc(bytes);
+        if (!p) return -1;
+        memset(p, 0, bytes);
+        u->ptr = p; u->pitch = pitch; u->cap_w = cw; u->cap_h = ch; u->bytes = bytes; u->mapped_pid = 0;
+    }
+    win->ub_on = true;
+    out->ptr = u->ptr; out->pitch = u->pitch; out->cap_w = u->cap_w; out->cap_h = u->cap_h; out->bytes = u->bytes;
+    return 0;
+}
+int ui_win_ub_info(int id, uint64_t *kva, uint32_t *pitch, uint32_t *cap_w, uint32_t *cap_h, uint64_t *bytes) {
+    ui_ub_info_t i;
+    if (ui_win_ub_acquire(id, &i) != 0) return -1;
+    *kva = (uint64_t)(uintptr_t)i.ptr; *pitch = i.pitch; *cap_w = i.cap_w; *cap_h = i.cap_h; *bytes = i.bytes;
+    return 0;
+}
+int32_t ui_win_ub_mapped_pid(int id) { return (id >= 0 && id < (int)UI_MAX_WINDOWS) ? g_ub[id].mapped_pid : 0; }
+void    ui_win_ub_set_mapped(int id, int32_t pid) { if (id >= 0 && id < (int)UI_MAX_WINDOWS) g_ub[id].mapped_pid = pid; }
+bool    ui_win_ub_active(int id) { return id >= 0 && id < (int)UI_MAX_WINDOWS && g_windows[id].used && g_windows[id].ub_on; }
+
+/* run of pixels starting at x on row sy that is (not) covered by a window ABOVE slot `self` */
+static int32_t ub_run(int32_t x, int32_t sy, int self, bool *covered) {
+    int32_t end = 0x7FFFFFFF; bool cov = false;
+    for (int i = self + 1; i < (int)UI_MAX_WINDOWS; i++) {
+        const ui_window_t *w = &g_windows[i];
+        if (!w->used || !w->open || w->minimized) continue;
+        if (sy < w->y || sy >= w->y + (int32_t)w->h) continue;
+        int32_t l = w->x, r = w->x + (int32_t)w->w;
+        if (x >= l && x < r) { cov = true; if (r < end) end = r; }
+        else if (l > x && l < end) end = l;
+    }
+    *covered = cov;
+    return end;
+}
+
+/* Copies a rectangle (client coordinates) of the window's buffer to the screen surface. */
+void ui_win_ub_present(int id, int32_t rx, int32_t ry, int32_t rw, int32_t rh) {
+    if (id < 0 || id >= (int)UI_MAX_WINDOWS) return;
+    ui_window_t *win = &g_windows[id];
+    ui_ub_t *u = &g_ub[id];
+    if (!win->used || !win->open || win->minimized || !win->ub_on || !u->ptr) return;
+    if (g_fb.mode != FB_MODE_LINEAR || g_fb.bytes_pp != 4) return;
+    int32_t cx = win->x, cy = win->y + (int32_t)UI_WIN_TITLEBAR_H;
+    int32_t cw = (int32_t)win->w, ch = (int32_t)win->h - (int32_t)UI_WIN_TITLEBAR_H;
+    if (cw > (int32_t)u->cap_w) cw = (int32_t)u->cap_w;
+    if (ch > (int32_t)u->cap_h) ch = (int32_t)u->cap_h;
+    if (rx < 0) { rw += rx; rx = 0; }
+    if (ry < 0) { rh += ry; ry = 0; }
+    if (rw > cw - rx) rw = cw - rx;
+    if (rh > ch - ry) rh = ch - ry;
+    if (rw <= 0 || rh <= 0) return;
+    uint8_t *dst = draw_buf();
+    int32_t sw = (int32_t)g_fb.width, sh = (int32_t)g_fb.height;
+    int32_t fx0 = 0x7FFFFFFF, fy0 = 0x7FFFFFFF, fx1 = -1, fy1 = -1;
+    /* the timer interrupt moves / resizes windows: it must not do that half-way through this copy */
+    uint64_t irq_fl; __asm__ volatile ("pushfq; popq %0; cli" : "=r"(irq_fl) :: "memory");
+    for (int32_t row = 0; row < rh; row++) {
+        int32_t sy = cy + ry + row;
+        if (sy < 0 || sy >= sh) continue;
+        int32_t x = cx + rx, xe = cx + rx + rw;
+        if (x < 0) x = 0;
+        if (xe > sw) xe = sw;
+        while (x < xe) {
+            bool cov; int32_t e = ub_run(x, sy, id, &cov); if (e > xe) e = xe;
+            if (!cov) {
+                memcpy(dst + (uint64_t)sy * g_fb.pitch + (uint64_t)x * 4u,
+                       u->ptr + (uint64_t)(ry + row) * u->pitch + (uint64_t)(x - cx) * 4u, (uint64_t)(e - x) * 4u);
+                if (x < fx0) fx0 = x;
+                if (e > fx1) fx1 = e;
+                if (sy < fy0) fy0 = sy;
+                if (sy + 1 > fy1) fy1 = sy + 1;
+            }
+            x = e;
+        }
+    }
+    if (irq_fl & 0x200u) __asm__ volatile ("sti" ::: "memory");
+    if (fx1 > fx0 && fy1 > fy0) fb_flip_rect(fx0, fy0, (uint32_t)(fx1 - fx0), (uint32_t)(fy1 - fy0));
+}
+
 static void ui_win_draw(int id) {
     ui_window_t *win = &g_windows[id];
     int32_t wx = win->x, wy = win->y;
@@ -3391,6 +3534,7 @@ static void ui_win_draw(int id) {
                        my + (int32_t)((UI_WIN_MIN_SZ - FB_FONT_H) / 2u),
                        "_", FB_WHITE, 0x606060U);
     }
+    if (win->ub_on) ui_win_ub_present(id, 0, 0, 0x7FFFFFFF, 0x7FFFFFFF);   /* the app's own pixels, clipped by windows above */
 }
 
 static void ui_taskbar_app_btn_rect(int slot_idx, int32_t panel_y,
@@ -3496,6 +3640,7 @@ int ui_win_create(const char *title, uint32_t w, uint32_t h, int32_t owner_pid) 
 
     ui_window_t *win = &g_windows[id];
     memset(win, 0, sizeof(*win));
+    if (g_ub[id].ptr) { memset(g_ub[id].ptr, 0, g_ub[id].bytes); g_ub[id].mapped_pid = 0; }
     win->used = true;
     win->owner_pid = owner_pid;
     win->w = w;
@@ -3657,10 +3802,16 @@ bool ui_win_get_rect(int win_id, int32_t *out_x, int32_t *out_y,
     if (!win->used || !win->open) return false;
     if (win->h <= UI_WIN_TITLEBAR_H) return false;
 
+    /* A minimized window must not be drawn into: the user process writes straight into the shared
+       surface, and the kernel does not present (or repair) tiles of a hidden window.  Report an
+       empty rectangle; apps skip drawing while w == 0 and redraw when it comes back. */
+    /* While the user drags or resizes the window the kernel moves/redraws it itself: an app that keeps drawing
+       frames at an ever older rectangle is what leaves ghosts behind (a frame can take longer than a tick). */
+    bool hidden = win->minimized || ((win->dragging || win->resizing) && !win->ub_on);
     if (out_x) *out_x = win->x;
     if (out_y) *out_y = win->y + (int32_t)UI_WIN_TITLEBAR_H;
-    if (out_w) *out_w = win->w;
-    if (out_h) *out_h = win->h - UI_WIN_TITLEBAR_H;
+    if (out_w) *out_w = hidden ? 0u : win->w;
+    if (out_h) *out_h = hidden ? 0u : win->h - UI_WIN_TITLEBAR_H;
     if (out_redraw_gen) *out_redraw_gen = win->redraw_gen;
     return true;
 }
@@ -3673,6 +3824,7 @@ int ui_win_close(int win_id) {
     DBG_VAL("WIN", "ui_win_close: id", (uint64_t)win_id);
     DBG_RC("WIN", "ui_win_close: owner_pid", win->owner_pid);
     ui_win_restore_bg(win_id, win->x, win->y);
+    ui_ghost_take(win_id, win->x, win->y, win->w, win->h);
     ui_focus_release(win_id);
     win->open = false;
     win->dragging = false;
@@ -3701,6 +3853,7 @@ static int ui_win_move_ex(int win_id, int32_t x, int32_t y, bool do_flip) {
 
     ui_win_capture(win_id, win->x, win->y);    
     ui_win_restore_bg(win_id, win->x, win->y);
+    ui_ghost_take(win_id, win->x, win->y, win->w, win->h);
     win->x = x;
     win->y = y;
     ui_win_save_bg(win_id, win->x, win->y);
@@ -3739,6 +3892,7 @@ static void ui_win_minimize(int id) {
 
     ui_win_capture(id, win->x, win->y);
     ui_win_restore_bg(id, win->x, win->y);
+    ui_ghost_take(id, win->x, win->y, win->w, win->h);
     win->minimized = true;
     win->dragging = false;
     ui_focus_release(id);
@@ -3788,6 +3942,7 @@ static void ui_win_toggle_maximize(int id) {
     int32_t panel_y = ui_taskbar_panel_y();
 
     ui_win_restore_bg(id, win->x, win->y);
+    ui_ghost_take(id, win->x, win->y, win->w, win->h);
     if (win->saved_bg) { kfree(win->saved_bg); win->saved_bg = NULL; }
     if (win->content_bak) { kfree(win->content_bak); win->content_bak = NULL; }
      
@@ -3859,6 +4014,7 @@ static uint8_t ui_win_edge_at(int id, int32_t x, int32_t y) {
 static void ui_win_set_geometry(int id, int32_t nx, int32_t ny, uint32_t nw, uint32_t nh) {
     ui_window_t *win = &g_windows[id];
     ui_win_restore_bg(id, win->x, win->y);
+    ui_ghost_take(id, win->x, win->y, win->w, win->h);
     if (win->saved_bg)    { kfree(win->saved_bg);    win->saved_bg = NULL; }
     if (win->content_bak) { kfree(win->content_bak); win->content_bak = NULL; }
 
@@ -4327,6 +4483,37 @@ int fb_set_display_mode(uint32_t w, uint32_t h, int rotation, int filter, int fi
 
 
 
+/* ---- API for the user-mode Settings app (Syscall.c: SYS_DISPLAY_MODE_AT / SYS_THEME_GET / SYS_THEME_SET) ---- */
+int fb_mode_at(int idx, uint32_t *w, uint32_t *h) {
+    if (idx < 0 || idx >= g_res_count || !w || !h) return -1;
+    *w = g_resolutions[idx].w;
+    *h = g_resolutions[idx].h;
+    return 0;
+}
+int fb_theme_count(void)   { return UI_THEME_COUNT; }
+int fb_theme_current(void) { return g_theme_idx; }
+int fb_theme_info(int idx, char *name, size_t n, uint32_t *taskbar, uint32_t *title, uint32_t *popup, uint32_t *text) {
+    if (idx < 0 || idx >= UI_THEME_COUNT || !name || n == 0) return -1;
+    const ui_theme_t *t = &g_themes[idx];
+    size_t i = 0;
+    for (; t->name[i] && i + 1 < n; i++) name[i] = t->name[i];
+    name[i] = '\0';
+    *taskbar = (uint32_t)t->taskbar_bg;
+    *title   = (uint32_t)t->win_titlebar_bg;
+    *popup   = (uint32_t)t->popup_bg;
+    *text    = (uint32_t)t->fg;
+    return 0;
+}
+int fb_theme_set(int idx) {
+    if (idx < 0 || idx >= UI_THEME_COUNT) return -1;
+    apply_theme(idx);
+    for (int i = 0; i < (int)UI_MAX_WINDOWS; i++) {          /* user-space windows repaint themselves */
+        ui_window_t *w = &g_windows[i];
+        if (w->used && w->open) w->redraw_gen++;
+    }
+    return 0;
+}
+
 #define THEME_WIN_W          300u
 #define THEME_WIN_H          276u
 
@@ -4507,6 +4694,14 @@ static void ui_open_theme_window(void) {
     } else if (g_windows[g_theme_win_id].minimized) {
         ui_win_restore_from_taskbar(g_theme_win_id);
     }
+}
+
+/* "Desktop settings" is the user-mode program /APPS/settings.elf (SysApps/Settings.c).  Called from the
+   timer interrupt, so the spawn is only POSTED to the ui-jobs thread; a second click while it runs does nothing.
+   The old built-in window above stays in the code but is not opened any more. */
+static int32_t g_settings_tid = -1;
+static void ui_open_settings(void) {
+    di_spawn("settings", "/APPS/settings.elf", "Desktop Settings", &g_settings_tid);
 }
 
  
@@ -5040,6 +5235,76 @@ static void di_redraw_others_in(int32_t x, int32_t y, int32_t w, int32_t h, int 
     }
 }
 
+/* ---- ghost sweep, part 2 (needs the wallpaper cache and the icon helpers above) ---- */
+/* class of the run that starts at pixel x of row sy: 0 = the swept window itself (the app owns it),
+   1 = under another window, 2 = free desktop.  Returns the end of the run. */
+static int32_t ghost_run(int32_t x, int32_t sy, int self, int *cls) {
+    int32_t end = 0x7FFFFFFF; bool in_self = false, in_other = false;
+    for (int i = 0; i < (int)UI_MAX_WINDOWS; i++) {
+        const ui_window_t *w = &g_windows[i];
+        if (!w->used || !w->open || w->minimized) continue;
+        if (sy < w->y || sy >= w->y + (int32_t)w->h) continue;
+        int32_t l = w->x, r = w->x + (int32_t)w->w;
+        if (x >= l && x < r) { if (i == self) in_self = true; else in_other = true; if (r < end) end = r; }
+        else if (l > x && l < end) end = l;
+    }
+    *cls = in_self ? 0 : in_other ? 1 : 2;
+    return end;
+}
+
+/* Puts the desktop back under a rectangle an interrupted app may have scribbled on.  Free desktop comes from
+   the CLEAN wallpaper cache (the remembered background can itself contain pixels of the app: it was copied from
+   the live surface), places under another window come from the remembered background. */
+static void ui_ghost_sweep(const ui_ghost_t *g) {
+    if (g_fb.mode != FB_MODE_LINEAR) return;
+    uint8_t *buf = draw_buf();
+    uint64_t bpp = g_fb.bytes_pp, row_bytes = (uint64_t)g->w * bpp;
+    int32_t sw = (int32_t)g_fb.width, sh = (int32_t)g_fb.height;
+    int32_t wp_w = g_wp_cache ? (int32_t)g_wp_cache_w : 0, wp_h = g_wp_cache ? (int32_t)g_wp_cache_h : 0;
+    int32_t x0 = g->x < 0 ? 0 : g->x, x1 = g->x + (int32_t)g->w; if (x1 > sw) x1 = sw;
+    for (uint32_t row = 0; row < g->h; row++) {
+        int32_t sy = g->y + (int32_t)row;
+        if (sy < 0 || sy >= sh) continue;
+        int32_t x = x0;
+        while (x < x1) {
+            int cls; int32_t end = ghost_run(x, sy, g->win, &cls); if (end > x1) end = x1;
+            if (cls == 2 && sy < wp_h && x < wp_w) {
+                int32_t e2 = end < wp_w ? end : wp_w;
+                for (int32_t xx = x; xx < e2; xx++) fb_put_pixel(xx, sy, g_wp_cache[(size_t)sy * g_wp_cache_w + (size_t)xx]);
+                if (end > e2 && g->bg) memcpy(buf + (uint64_t)sy * g_fb.pitch + (uint64_t)e2 * bpp,
+                                     g->bg + (uint64_t)row * row_bytes + (uint64_t)(e2 - g->x) * bpp, (uint64_t)(end - e2) * bpp);
+            } else if (cls != 0 && g->bg) {
+                memcpy(buf + (uint64_t)sy * g_fb.pitch + (uint64_t)x * bpp,
+                       g->bg + (uint64_t)row * row_bytes + (uint64_t)(x - g->x) * bpp, (uint64_t)(end - x) * bpp);
+            }
+            x = end;
+        }
+    }
+    for (int i = 0; i < g_di_n; i++) {                                   /* desktop icons that were underneath */
+        if (g_di_hidden[i]) continue;
+        int32_t ix, iy, fx, fy, fw, fh;
+        di_pos(i, &ix, &iy);
+        di_full_rect(ix, iy, &fx, &fy, &fw, &fh);
+        if (di_overlap(g->x, g->y, (int32_t)g->w, (int32_t)g->h, fx, fy, fw, fh) && !di_rect_hits_window(fx, fy, fw, fh))
+            g_di_def[i].draw(*g_di_def[i].hover);
+    }
+    fb_flip_rect(g->x, g->y, g->w, g->h);
+}
+
+static void ui_ghost_tick(void) {
+    for (int i = 0; i < UI_GHOSTS; i++) {
+        ui_ghost_t *g = &g_ghosts[i];
+        if (!g->used) continue;
+        g->age++;
+        /* the app may still be finishing a frame it started before the change: sweep again and again, with growing gaps */
+        if (g->age == 3 || g->age == 6 || g->age == 12 || g->age == 25 || g->age == 50 || g->age == 90) ui_ghost_sweep(g);
+        if (g->age >= 90) { if (g->bg) kfree(g->bg); g->bg = NULL; g->used = false; }
+    }
+}
+
+/* called from the 100 Hz scheduler tick (boot CPU, big kernel lock held) */
+void ui_ghost_poll(void) { ui_ghost_tick(); }
+
 static void di_spawn_now(const char *tag, const char *path, const char *title, int32_t *tidp) {
     if (*tidp >= 0 && sched_task_alive((uint32_t)*tidp)) { DBG_MSG("FXA", "icon: already running, repeated spawn skipped"); return; }
     if (g_launch_busy) { DBG_MSG("FXA", "icon: launch ignored, another launch is in progress"); return; }
@@ -5496,7 +5761,7 @@ void ui_desktop_handle_mouse(int32_t x, int32_t y, uint8_t buttons) {
             ctxmenu_restore_bg(g_ctxmenu_x, g_ctxmenu_y);
             g_ctxmenu_open = false;
             if (g_ctxmenu_icon >= 0) { int ic = g_ctxmenu_icon; g_ctxmenu_icon = -1; di_hide(ic); }
-            else                     ui_open_theme_window();
+            else                     ui_open_settings();
         } else if (left_click && !now_hover &&
                    !point_in_rect(x, y, g_ctxmenu_x, g_ctxmenu_y, CTXMENU_W, CTXMENU_H)) {
              

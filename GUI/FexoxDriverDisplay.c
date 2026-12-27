@@ -483,6 +483,7 @@ static void emit_logical(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     uint64_t fl = FDD_IRQ_SAVE();
     blit_core(dx0, dy0, dx1, dy1, g.front + (uint64_t)dy0 * g.ppitch + (uint64_t)dx0 * 4u, g.ppitch, true);
     cursor_fix(dx0, dy0, dx1, dy1);
+    fdd_sfence();                      /* scaled / rotated path stores to the WC framebuffer too */
     FDD_IRQ_RESTORE(fl);
 }
 

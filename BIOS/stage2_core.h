@@ -352,8 +352,8 @@ static int vbe_pick(const vbe_mode_t *m, int n, u32 want_w, u32 want_h, u32 nat_
         order[cnt++] = i;
     }
      
-    static const u32 EXACT_WANT = 0x40000000u, EXACT_NAT = 0x20000000u;
-    static const u32 BELOW_NAT  = 0x10000000u, SAFE_BONUS = 0x01000000u;
+    static const u32 EXACT_WANT = 0x40000000u, EXACT_NAT = 0x20000000u, NEAR_NAT = 0x18000000u;
+    static const u32 BELOW_NAT  = 0x10000000u, ASPECT_OK = 0x04000000u, SAFE_BONUS = 0x01000000u;
     u32 score[128];
     for (int k = 0; k < cnt; k++) {
         const vbe_mode_t *v = &m[order[k]];
@@ -362,10 +362,21 @@ static int vbe_pick(const vbe_mode_t *m, int n, u32 want_w, u32 want_h, u32 nat_
         if (want_w && v->w == want_w && v->h == want_h)       s = EXACT_WANT;
         else if (nat_w && v->w == nat_w && v->h == nat_h)     s = EXACT_NAT;
         else if (nat_w) {
-                                                                                                    
-            if (v->w <= nat_w && v->h <= nat_h) s = BELOW_NAT + (area >> 4);
+            /* VBE widths are usually multiples of 8, so a 1366x768 panel is offered as 1360x768
+               (or 1368x768).  That is the native mode for all practical purposes. */
+            int dw = (int)v->w - (int)nat_w, dh = (int)v->h - (int)nat_h;
+            if (dw < 0) dw = -dw;
+            if (dh < 0) dh = -dh;
+            if (dw <= 16 && dh <= 8) s = NEAR_NAT - (u32)(dw + dh);
+            else if (v->w <= nat_w && v->h <= nat_h) {
+                /* smaller than native: prefer the same aspect ratio (within ~3%), then the biggest */
+                u64 l = (u64)v->w * nat_h, r = (u64)v->h * nat_w;
+                u64 diff = l > r ? l - r : r - l;
+                s = BELOW_NAT + (area >> 4);
+                if (diff * 100 <= r * 3) s += ASPECT_OK;
+            }
         } else {
-                                                                              
+            /* no EDID: biggest mode up to 1280x1024, else up to 1920x1200 */
             if (v->w <= 1280 && v->h <= 1024)       s = SAFE_BONUS + (area >> 4);
             else if (v->w <= 1920 && v->h <= 1200)  s = area >> 4;
         }
