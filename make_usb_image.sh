@@ -22,6 +22,11 @@
 
 
 set -e
+
+# mtools без вопросов: при повторном mmd/mcopy он спрашивает "overwrite/skip?" и ждёт ввода
+# (у mmd вопрос скрыт из-за 2>/dev/null - выглядит как зависание). -D s = пропустить, -D o = перезаписать.
+mmd()   { timeout 30 mmd   -D s "$@" </dev/null; }
+mcopy() { timeout 120 mcopy -D o "$@" </dev/null; }
 echo "=== Fexox OS: сборка build/usb.img (MBR: раздел 1 FAT32 + раздел 2 FHFS) ==="
 
 command -v mformat >/dev/null || { echo "[!] mtools не найден (pacman -S mingw-w64-ucrt-x86_64-mtools)"; exit 1; }
@@ -86,19 +91,38 @@ mmd -i "$PART" ::APPS 2>/dev/null || true
 [ -f build/browser.elf ]  && mcopy -i "$PART" build/browser.elf  ::APPS/browser.elf  && echo "[OK] browser.elf -> ::APPS/browser.elf"
 
 # ---- остальные приложения и тесты (musl / zlib / libffi) ----
-for e in musltest musltest_dyn zlibtest zlibtest_dyn ffitest ffitest_dyn; do
+for e in settings musltest musltest_dyn zlibtest zlibtest_dyn ffitest ffitest_dyn freetypetest freetypetest_dyn textdemo pngtest pngtest_dyn; do
     if [ -f "build/$e.elf" ]; then
         mcopy -i "$PART" "build/$e.elf" "::APPS/$e.elf" && echo "[OK] $e.elf -> ::APPS/$e.elf"
     fi
 done
 
+# ---- шрифты (DejaVu из ./build_freetype.sh): ::UI/*.ttf, ядро при загрузке копирует ::UI в /UI ----
+if ls Resources/freetype/fonts/*.ttf >/dev/null 2>&1; then
+    mmd -i "$PART" ::UI 2>/dev/null || true
+    for f in Resources/freetype/fonts/*.ttf; do
+        mcopy -i "$PART" "$f" "::UI/$(basename "$f")" && echo "[OK] $(basename "$f") -> ::UI/"
+    done
+fi
+
 # ---- /lib: динамический линкер и .so (ядро при загрузке копирует ::LIB в /lib) ----
 mmd -i "$PART" ::LIB 2>/dev/null || true
-for l in "Resources/musl/out/lib/ld-musl-x86_64.so.1" "Resources/zlib/out/lib/libz.so.1" Resources/libffi/out/lib/libffi.so.[0-9]*; do
+for l in "Resources/musl/out/lib/ld-musl-x86_64.so.1" "Resources/zlib/out/lib/libz.so.1" "Resources/libpng/out/lib/libpng16.so.16" Resources/libffi/out/lib/libffi.so.[0-9]* "Resources/freetype/out/lib/libfreetype.so.6"; do
     if [ -f "$l" ]; then
         mcopy -i "$PART" "$l" "::LIB/$(basename "$l")" && echo "[OK] $(basename "$l") -> ::LIB/"
     fi
 done
+
+# ---- SDK для FPC: заголовки и crt*.o (сами .so лежат в ::LIB) ----
+mmd -i "$PART" ::SDK ::SDK/include ::SDK/lib 2>/dev/null || true
+for d in musl zlib libpng freetype libffi; do
+    if [ -d "Resources/$d/out/include" ]; then mcopy -s -i "$PART" Resources/$d/out/include/* ::SDK/include/; fi
+done
+if ls KernelOther/*.h >/dev/null 2>&1; then mcopy -i "$PART" KernelOther/*.h ::SDK/include/; fi
+for o in crt1.o crti.o crtn.o; do
+    if [ -f "Resources/musl/out/lib/$o" ]; then mcopy -i "$PART" "Resources/musl/out/lib/$o" "::SDK/lib/$o"; fi
+done
+echo "[OK] SDK для FPC -> ::SDK/"
 
 if [ "$FHFS_MB" = "0" ]; then
     cp -f "$PART" "$IMG"

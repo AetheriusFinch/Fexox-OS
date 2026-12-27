@@ -51,7 +51,10 @@
 #define SYS_WIN_GET_RECT  603   
 #define SYS_INPUT_POLL    604   
 #define SYS_KBD_READ_CHAR 605   
+#define SYS_WIN_GET_BUFFER 606  /* a1 = win id, a2 = sc_win_buf_t * : the window's private pixel buffer (compositor) -> 0 / -errno */
+#define SYS_WIN_PRESENT   607   /* a1 = win id, a2,a3 = x,y, a4,a5 = w,h (client coordinates): copy that part of the buffer to the screen */
 #define SYS_KLOG_READ     880   
+#define SYS_TRACE_CTL     881   /* a1: 0 = read, 1 = set;  a2: 0/1.  Per-syscall debug trace ([SC] syscall nr=...). Off by default.  -> current state */
 
 /* display control (FexoxDriverDisplay) */
 #define SYS_DISPLAY_GET   530   /* a1 = sc_display_info_t *                         -> 0 / -errno */
@@ -63,6 +66,9 @@
 #define SYS_IMAGE_LOAD    535   /* a1 = path, a2 = sc_image_req_t *                  -> 0 / -errno */
 #define SYS_LAUNCH_ELF    536   /* a1 = path of an .elf: starts it as a new program (like a desktop icon) -> tid / -errno */
 #define SYS_DESKTOP_SHORTCUT 537 /* a1 = path of an .elf, a2 = title or 0: puts an icon on the desktop -> 0 queued / 1 already there / -errno */
+#define SYS_DISPLAY_MODE_AT 538  /* a1 = index, a2 = uint32_t out[2] (width, height): the resolutions the display offers -> 0 / -ENOENT past the end */
+#define SYS_THEME_GET     539    /* a1 = sc_theme_info_t *                            -> 0 / -errno */
+#define SYS_THEME_SET     540    /* a1 = theme index                                  -> 0 / -EINVAL */
 
 #define SYS_NET_SOCKET    700
 #define SYS_NET_CONNECT   701
@@ -462,6 +468,15 @@ typedef struct {
     uint32_t redraw_gen;
 } sc_win_rect_t;
 
+/* Private pixel buffer of a window.  Pixels are in the native framebuffer format (same shifts as SYS_GET_FRAMEBUFFER).
+   Draw the client area at (0,0) .. (w,h) of the window; pitch and capacity stay fixed while the window lives. */
+typedef struct {
+    uint64_t virt_addr;
+    uint32_t pitch;          /* bytes per row */
+    uint32_t cap_w, cap_h;   /* pixels that fit; the window is never drawn larger than this */
+    uint32_t reserved;
+} sc_win_buf_t;
+
 /* Display state.  `generation` changes on every resolution / rotation / filter change: an app
    keeps the value it saw, polls SYS_DISPLAY_GET (or sleeps in SYS_DISPLAY_WAIT) and relayouts
    when it changes.  The framebuffer pointer from SYS_GET_FRAMEBUFFER stays valid (fixed pitch,
@@ -507,6 +522,16 @@ typedef struct {
     uint32_t cap_w, cap_h;
     uint32_t out_w, out_h;
 } sc_image_req_t;
+
+/* desktop themes (Settings app): what the kernel offers and which one is active */
+typedef struct {
+    char     name[24];
+    uint32_t taskbar_bg, titlebar_bg, popup_bg, text;      /* 0xRRGGBB, for a small preview */
+} sc_theme_entry_t;
+typedef struct {
+    uint32_t count, current;                               /* count <= 8 */
+    sc_theme_entry_t t[8];
+} sc_theme_info_t;
 
  
 

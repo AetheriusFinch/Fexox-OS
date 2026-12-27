@@ -1,6 +1,7 @@
 /* Fexox OS Project, EULA GPLv2 */
  
 
+#include "Scheduler.h"
 #include "FexoxHybridFS.h"
 #include "debug_out.h"
 
@@ -14,20 +15,15 @@ extern uint64_t usb_tsc_per_ms(void);
  
 static void *fh_zalloc(uint64_t n) {
     void *p = kmalloc(n);
-    if (p) { uint8_t *b = (uint8_t *)p; for (uint64_t i = 0; i < n; i++) b[i] = 0; }
+    if (p) { uint8_t *b = (uint8_t *)p; __asm__ volatile ("rep stosb" : "+D"(b), "+c"(n) : "a"(0) : "memory"); }
     return p;
 }
 typedef struct { uint64_t v; } __attribute__((packed, may_alias)) fh_u64u_t;    
 static void fh_set(void *d, uint8_t v, uint64_t n) {
-    uint8_t *p = (uint8_t *)d;
-    uint64_t w = 0x0101010101010101ULL * v;
-    while (n >= 8) { ((fh_u64u_t *)p)->v = w; p += 8; n -= 8; }
-    while (n--) *p++ = v;
+    __asm__ volatile ("rep stosb" : "+D"(d), "+c"(n) : "a"(v) : "memory");
 }
 static void fh_cpy(void *d, const void *s, uint64_t n) {
-    uint8_t *dd = (uint8_t *)d; const uint8_t *ss = (const uint8_t *)s;
-    while (n >= 8) { ((fh_u64u_t *)dd)->v = ((const fh_u64u_t *)ss)->v; dd += 8; ss += 8; n -= 8; }
-    while (n--) *dd++ = *ss++;
+    __asm__ volatile ("rep movsb" : "+D"(d), "+S"(s), "+c"(n) :: "memory");
 }
 static void fh_move(void *d, const void *s, uint64_t n) {
     uint8_t *dd = (uint8_t *)d; const uint8_t *ss = (const uint8_t *)s;
@@ -43,6 +39,7 @@ static int fh_cmp(const void *a, const void *b, uint64_t n) {
 static uint32_t fh_slen(const char *s) { uint32_t n = 0; while (s[n]) n++; return n; }
 static bool fh_is_zero(const void *p, uint64_t n) {
     const uint8_t *b = (const uint8_t *)p;
+    while (n >= 8) { if (((const fh_u64u_t *)b)->v) return false; b += 8; n -= 8; }
     for (uint64_t i = 0; i < n; i++) if (b[i]) return false;
     return true;
 }
@@ -50,7 +47,7 @@ static bool fh_is_zero(const void *p, uint64_t n) {
 #define BLK        4096u
 #define FANOUT     128u
 #define UB_SLOTS   16u
-#define HOT_SLOTS  8
+#define HOT_SLOTS  32      /* cached records: up to 2-4 MiB (was 8) */
 #define IHASH      256u
 #define ICACHE_MAX 2048u
 #define DIRTY_LIMIT (8u * 1024u * 1024u)
@@ -63,7 +60,8 @@ static bool fh_is_zero(const void *p, uint64_t n) {
  
  
  
-static uint32_t g_crc[256];
+static uint32_t g_crc[8][256];
+static bool     g_crc_hw;    /* CPU has the SSE4.2 crc32 instruction (same CRC32C polynomial) */
 static bool     g_crc_ok;
 
 static void fh_crc_init(void) {
@@ -71,17 +69,40 @@ static void fh_crc_init(void) {
     for (uint32_t i = 0; i < 256; i++) {
         uint32_t c = i;
         for (int k = 0; k < 8; k++) c = (c & 1) ? (c >> 1) ^ 0x82F63B78u : (c >> 1);
-        g_crc[i] = c;
+        g_crc[0][i] = c;
     }
+    for (int t = 1; t < 8; t++)
+        for (uint32_t i = 0; i < 256; i++) g_crc[t][i] = (g_crc[t - 1][i] >> 8) ^ g_crc[0][g_crc[t - 1][i] & 0xFF];
+    uint32_t a = 1, b, c, d;
+    __asm__ volatile ("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
+    g_crc_hw = (c >> 20) & 1;
     g_crc_ok = true;
 }
 
+/* Same result as the old byte-by-byte version (on-disk format unchanged), 8 bytes per step. */
 static uint64_t fh_cksum(const void *p, uint64_t n) {
     const uint8_t *b = (const uint8_t *)p;
     uint32_t c = 0xFFFFFFFFu, a = 1, s = 0;
-    for (uint64_t i = 0; i < n; i++) {
-        uint8_t v = b[i];
-        c = g_crc[(c ^ v) & 0xFF] ^ (c >> 8);
+    const uint64_t M = 0x00FF00FF00FF00FFULL;
+    while (n >= 8) {
+        uint64_t w = ((const fh_u64u_t *)b)->v;
+        if (g_crc_hw) {
+            uint64_t c64 = c;
+            __asm__ ("crc32q %1, %0" : "+r"(c64) : "rm"(w));
+            c = (uint32_t)c64;
+        } else {
+            uint64_t x = w ^ c;
+            c = g_crc[7][x & 0xFF] ^ g_crc[6][(x >> 8) & 0xFF] ^ g_crc[5][(x >> 16) & 0xFF] ^ g_crc[4][(x >> 24) & 0xFF] ^
+                g_crc[3][(x >> 32) & 0xFF] ^ g_crc[2][(x >> 40) & 0xFF] ^ g_crc[1][(x >> 48) & 0xFF] ^ g_crc[0][x >> 56];
+        }
+        uint64_t lo = w & M, hi = (w >> 8) & M;          /* bytes 0,2,4,6 and 1,3,5,7 */
+        s += 8u * a + (uint32_t)((lo * 0x0008000600040002ULL) >> 48) + (uint32_t)((hi * 0x0007000500030001ULL) >> 48);
+        a += (uint32_t)(((lo + hi) * 0x0001000100010001ULL) >> 48);
+        b += 8; n -= 8;
+    }
+    while (n--) {
+        uint8_t v = *b++;
+        c = g_crc[0][(c ^ v) & 0xFF] ^ (c >> 8);
         a += v; s += a;
     }
     return ((uint64_t)(s ^ (a << 16)) << 32) | (uint64_t)(~c);
@@ -103,7 +124,7 @@ static uint32_t fh_lz_compress(const uint8_t *src, uint32_t n, uint8_t *dst, uin
     uint32_t base = *basep;
     if (base > 0xF0000000u) { fh_set(ht, 0, (1u << LZ_HBITS) * 4); base = 1; }
     if (base == 0) base = 1;
-    uint32_t ip = 0, anchor = 0, op = 0;
+    uint32_t ip = 0, anchor = 0, op = 0, misses = 0;
     const uint32_t mflimit = n - 12, matchlimit = n - 5;
 
     while (ip < mflimit) {
@@ -127,8 +148,8 @@ static uint32_t fh_lz_compress(const uint8_t *src, uint32_t n, uint8_t *dst, uin
             t |= (m >= 15 ? 15u : m);
             if (m >= 15) { m -= 15; while (m >= 255) { dst[op++] = 255; m -= 255; } dst[op++] = (uint8_t)m; }
             *tok = (uint8_t)t;
-            ip += ml; anchor = ip;
-        } else ip++;
+            ip += ml; anchor = ip; misses = 0;
+        } else ip += 1 + (misses++ >> 5);     /* incompressible data: step further and further */
     }
     uint32_t lit = n - anchor;
     if (op + 1 + lit / 255 + 1 + lit > cap) { *basep = base + n; return 0; }
@@ -239,12 +260,37 @@ __attribute__((weak)) uint64_t fhfs_time_ns(void) {
 }
 __attribute__((weak)) int blkdev_flush(blkdev_t *dev) { (void)dev; return 0; }
 
+/* ДИАГНОСТИКА зависаний: кто держит блокировку и какой запрос к диску не вернулся */
+static volatile uint32_t g_fh_owner, g_io_cnt, g_io_wr, g_io_tid;
+static volatile uint64_t g_fh_since, g_io_lba, g_io_since;
+static uint32_t fh_tid(void) { task_t *t = sched_current(); return t ? t->tid : 0; }
+static void fh_taken(void) { g_fh_owner = fh_tid(); g_fh_since = fh_now_ms(); }
+static void fh_report(const char *why) {
+    dbg_puts("[FHFS-DIAG] "); dbg_puts(why); dbg_puts("\n");
+    DBG_VAL("FHFS-DIAG", "reporter tid", fh_tid());
+    DBG_VAL("FHFS-DIAG", "lock owner tid", g_fh_owner);
+    DBG_VAL("FHFS-DIAG", "lock held ms", fh_now_ms() - g_fh_since);
+    if (g_io_since) {
+        DBG_VAL("FHFS-DIAG", "disk request pending, lba", g_io_lba);
+        DBG_VAL("FHFS-DIAG", "sectors", g_io_cnt);
+        DBG_VAL("FHFS-DIAG", "write", g_io_wr);
+        DBG_VAL("FHFS-DIAG", "issued by tid", g_io_tid);
+        DBG_VAL("FHFS-DIAG", "pending ms", fh_now_ms() - g_io_since);
+    }
+}
+
 static void fh_lock(fhfs_t *fs) {
     int spins = 0;
+    uint64_t next = fh_now_ms() + 10000;
     while (__atomic_exchange_n(&fs->lock, 1, __ATOMIC_ACQUIRE)) {
         __asm__ volatile ("pause" ::: "memory");
-        if (++spins > 2000) { spins = 0; sched_yield(); }
+        if (++spins > 2000) {
+            spins = 0;
+            if (fh_now_ms() >= next) { fh_report("lock stuck"); next = fh_now_ms() + 10000; }
+            sched_yield();
+        }
     }
+    fh_taken();
 }
 static void fh_unlock(fhfs_t *fs) { __atomic_store_n(&fs->lock, 0, __ATOMIC_RELEASE); }
 
@@ -255,7 +301,9 @@ static int fh_bio(fhfs_t *fs, uint64_t blk, uint32_t nb, void *buf, bool wr) {
     uint32_t chunk = 256;                          
     while (cnt) {
         uint32_t c = cnt > chunk ? chunk : cnt;
+        g_io_lba = lba; g_io_cnt = c; g_io_wr = wr; g_io_tid = fh_tid(); g_io_since = fh_now_ms() | 1;
         int r = wr ? blkdev_write(fs->dev, lba, c, p) : blkdev_read(fs->dev, lba, c, p);
+        g_io_since = 0;
         if (r != VFS_OK) { DBG_VAL("FHFS", "EIO block io, lba", lba); DBG_RC("FHFS", "EIO block io rc", r); return FH_EIO; }
         lba += c; cnt -= c; p += (uint64_t)c * fs->dev->sector_size;
     }
@@ -405,9 +453,26 @@ static void fh_free_bp(fhfs_t *fs, const fh_bp_t *bp) {
 static int fh_read_bp(fhfs_t *fs, const fh_bp_t *bp, void *out) {
     if (!bp->blk) { fh_set(out, 0, bp->lsize); return FH_OK; }
     uint32_t nb = bp_nblk(bp);
-    int r = fh_bread(fs, bp->blk, nb, fs->iobuf);
-    if (r) return r;
-    if (fh_cksum(fs->iobuf, bp->clen) != bp->cksum) { fs->cksum_errors++; { DBG_VAL("FHFS", "ECORRUPT at line", __LINE__); return FH_ECORRUPT; } }
+    uint64_t first_sum = 0;
+    bool same = true;
+    for (int attempt = 0; ; attempt++) {
+        int r = fh_bread(fs, bp->blk, nb, fs->iobuf);
+        if (r) return r;
+        uint64_t sum = fh_cksum(fs->iobuf, bp->clen);
+        if (sum == bp->cksum) {
+            if (attempt) DBG_VAL("FHFS", "checksum OK after re-read (transfer error), lba", bp->blk * fs->spb);
+            break;
+        }
+        fs->cksum_errors++;
+        if (attempt == 0) first_sum = sum; else if (sum != first_sum) same = false;
+        if (attempt == 2) {
+            DBG_VAL("FHFS", "bad checksum, lba", bp->blk * fs->spb);
+            DBG_VAL("FHFS", "bad checksum, sectors", (uint64_t)nb * fs->spb);
+            DBG_VAL("FHFS", "same data on 3 reads (1=bad on disk, 0=bad transfer)", same ? 1 : 0);
+            DBG_VAL("FHFS", "ECORRUPT at line", __LINE__);
+            return FH_ECORRUPT;
+        }
+    }
     if (bp->comp) return fh_lz_decompress(fs->iobuf, bp->clen, (uint8_t *)out, bp->lsize);
     fh_cpy(out, fs->iobuf, bp->lsize);
     return FH_OK;
@@ -685,11 +750,12 @@ static int hot_get(fhfs_t *fs, fhfs_inode_t *ip, int64_t idx, bool load, fh_hot_
         fh_iput_l(old);
     }
     if (!h->buf) { h->buf = (uint8_t *)kmalloc(fs->rec_size); if (!h->buf) return FH_ENOMEM; }
-    fh_set(h->buf, 0, fs->rec_size);
-    if (load) {
+    if (load) {          /* !load: the caller overwrites the whole record, no need to clear it */
         fh_bp_t bp;
         int r = tree_lookup(fs, &ip->tree, (uint64_t)idx, &bp); if (r) return r;
-        if (bp.blk) { r = fh_read_bp(fs, &bp, h->buf); if (r) return r; }
+        uint32_t got = 0;
+        if (bp.blk) { r = fh_read_bp(fs, &bp, h->buf); if (r) return r; got = bp.lsize; }
+        if (got < fs->rec_size) fh_set(h->buf + got, 0, fs->rec_size - got);
     }
     h->ip = ip; ip->ref++; h->idx = idx; h->used = true; h->dirty = false; h->stamp = ++fs->stamp;
     *out = h;
@@ -1729,7 +1795,7 @@ fhfs_t *fhfs_mount_dev(blkdev_t *dev, uint32_t flags, int *err) {
         if (u->magic != FH_UB_MAGIC || u->cksum != fh_cksum(u, offsetof(fh_uber_t, cksum))) continue;
         if (!have || u->txg > best.txg) { best = *u; have = true; }
     }
-    if (!have) { fh_teardown_buffers(fs); kfree(fs); *err = FH_ECORRUPT; return NULL; }
+    if (!have) { DBG_MSG("FHFS", "mount failed: no valid uberblock"); fh_teardown_buffers(fs); kfree(fs); *err = FH_ECORRUPT; return NULL; }
     fs->txg = best.txg; fs->open_txg = best.txg + 1;
     fs->itree.root = best.inode_root; fs->itree.depth = best.inode_depth;
 
@@ -1756,7 +1822,10 @@ fhfs_t *fhfs_mount_dev(blkdev_t *dev, uint32_t flags, int *err) {
             kfree(tab);
         }
     }
-    if (r) { kfree(sc); fh_teardown_buffers(fs); kfree(fs); *err = r; return NULL; }
+    if (r) {
+        DBG_VAL("FHFS", "mount failed in block scan, error", (uint64_t)(int64_t)r);
+        kfree(sc); fh_teardown_buffers(fs); kfree(fs); *err = r; return NULL;
+    }
     fs->ino_hint = sc->have_ff ? sc->first_free : (sc->next_leaf ? sc->next_leaf * 16 : 2);
     if (fs->ino_hint < 2) fs->ino_hint = 2;
 
@@ -1823,10 +1892,14 @@ void fhfs_tick(void) {
     uint64_t now = fh_now_ms();
     for (int i = 0; i < 4; i++) {
         fhfs_t *fs = g_mounted[i];
+        static uint64_t s_report;
+        if (fs && fs->lock && now - g_fh_since > 10000 && now - s_report > 10000) {
+            s_report = now; fh_report("watchdog: lock held too long");
+        }
         if (!fs || fs->ro || fs->dead || !fs->gdirty) continue;
         uint64_t iv = fs->media == FH_MEDIA_FLASH ? 15000 : (fs->media == FH_MEDIA_HDD ? 5000 : 3000);
         if (now - fs->last_commit_ms < iv) continue;
-        if (__atomic_exchange_n(&fs->lock, 1, __ATOMIC_ACQUIRE) == 0) { fh_commit(fs); fh_unlock(fs); }
+        if (__atomic_exchange_n(&fs->lock, 1, __ATOMIC_ACQUIRE) == 0) { fh_taken(); fh_commit(fs); fh_unlock(fs); }
     }
 }
 

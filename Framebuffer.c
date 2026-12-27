@@ -823,6 +823,11 @@ static inline int bcd_to_bin(uint8_t v) {
     return (v & 0x0F) + ((v >> 4) * 10);
 }
 
+/* Minutes added to the RTC value.  0 = show exactly what the BIOS/UEFI clock says (the usual case:
+   the RTC holds local time).  Only needed when the RTC is kept in UTC (QEMU default, Linux dual boot):
+   put e.g. "3" or "+5:30" or "-4" into /etc/timezone.cfg. */
+static int g_tz_min = 0;
+
 static void rtc_get_msk(int *out_h, int *out_m, int *out_s) {
      
 
@@ -849,24 +854,26 @@ static void rtc_get_msk(int *out_h, int *out_m, int *out_s) {
 
     uint8_t sb = cmos_read(0x0B);
 
-    if (!(sb & 0x04)) {
+    bool pm = false;
+    if (!(sb & 0x02)) {                       /* 12-hour mode: bit 7 of the hour is PM, take it off first */
+        pm = (hh & 0x80) != 0;
+        hh &= 0x7F;
+    }
+    if (!(sb & 0x04)) {                       /* BCD */
         ss = (uint8_t)bcd_to_bin(ss);
         mm = (uint8_t)bcd_to_bin(mm);
         hh = (uint8_t)bcd_to_bin(hh);
     }
-
     if (!(sb & 0x02)) {
-        bool pm = (hh & 0x80) != 0;
-        hh &= 0x7F;
         if (pm && hh != 12) hh += 12;
         else if (!pm && hh == 12) hh = 0;
     }
 
-    int h = (int)hh + 3;
-    if (h >= 24) h -= 24;
+    int tot = ((int)hh * 60 + (int)mm + g_tz_min) % 1440;
+    if (tot < 0) tot += 1440;
 
-    *out_h = h;
-    *out_m = (int)mm;
+    *out_h = tot / 60;
+    *out_m = tot % 60;
     *out_s = (int)ss;
 }
 
@@ -931,7 +938,7 @@ typedef struct {
 
 static const ui_theme_t g_themes[UI_THEME_COUNT] = {
     /* name           wallpaper              taskbar    menu_btn   app_btn    title bar  text       popup      border     item       hover      item text */
-    { "Fexox",       "nicholas-stankus.jpg", 0xE3E4E9U, 0xD9DADFU, 0xD3D5DCU, 0x2B2D33U, 0x1B1C20U, 0xEDEEF2U, 0xB4B7C0U, 0xFFFFFFU, 0xD3DBEBU, 0x202020U },
+    { "Fexox",       "WallpaperLight.png", 0xE3E4E9U, 0xD9DADFU, 0xD3D5DCU, 0x2B2D33U, 0x1B1C20U, 0xEDEEF2U, 0xB4B7C0U, 0xFFFFFFU, 0xD3DBEBU, 0x202020U },
     { "Cosmic-Dark", "Space.jpg",            0x181A20U, 0x23262EU, 0x2A2D37U, 0x1E2026U, 0xE8EAF0U, 0x20232BU, 0x3A3E4AU, 0x2A2D37U, 0x3A4052U, 0xE8EAF0U },
 };
 
@@ -982,8 +989,8 @@ static void ui_system_reboot(void);
 
 
 
-#define FXAPP_ICON_W          32u
-#define FXAPP_ICON_H          32u
+#define FXAPP_ICON_W          48u
+#define FXAPP_ICON_H          48u
 #define FXAPP_ICON_MARGIN     16    
 #define FXAPP_ICON_HALO_PAD    6    
 #define FXAPP_ICON_HALO_COLOR  0x9B59B6U    
@@ -1091,6 +1098,14 @@ static fb_color_t *g_musl_icon_clean_bg = NULL;
 static bool         g_musl_icon_hover = false;
 static int32_t      g_musl_running_tid = -1;
 
+static void di_pos(int idx, int32_t *x, int32_t *y);
+#define DI_BASE_COUNT 5                 /* My Computer, Calculator, SysLogs, Browser, MuslTest */
+#define DI_EXTRA_MAX  27                /* extra apps found in /APPS, g_dx_static or created as shortcuts */
+#define DI_MAX        (DI_BASE_COUNT + DI_EXTRA_MAX)
+static int g_di_n = DI_BASE_COUNT;      /* icons actually on the desktop */
+static bool g_di_hidden[DI_MAX];        /* "Delete icon": slot kept (stable order), not drawn / not clickable */
+extern void ui_cursor_set_shape(int shape);   /* ui_extra.c: 0 = arrow, 1 = resize.png */
+static void browser_capture_icon_bg(void);
 static void icon_rect(int32_t *ix, int32_t *iy);
 static void calc_icon_rect(int32_t *ix, int32_t *iy);
 static void syslogs_icon_rect(int32_t *ix, int32_t *iy);
@@ -1120,7 +1135,15 @@ static void musl_draw_icon(bool hovered);
 #define UI_WIN_CLOSE_SZ       20u
 #define UI_WIN_EXPAND_SZ      20u
 #define UI_WIN_MIN_SZ         20u
-#define UI_WIN_BTN_GAP         4u    
+#define UI_WIN_BTN_GAP         4u
+/* window resize by dragging an edge / corner */
+#define UI_WIN_RESIZE_GRAB     5     /* grab zone width, px, inside the window border */
+#define UI_WIN_MIN_W         160u    /* fits the 3 titlebar buttons */
+#define UI_WIN_MIN_H         (UI_WIN_TITLEBAR_H + 48u)
+#define UI_RS_L 1u
+#define UI_RS_R 2u
+#define UI_RS_T 4u
+#define UI_RS_B 8u    
  
 static fb_color_t UI_WIN_TITLEBAR_BG = 0x2B2D33U;
 #define UI_WIN_TITLEBAR_FG    FB_WHITE
@@ -1155,6 +1178,11 @@ typedef struct {
 
 
     bool        dragging;
+    bool        resizing;                 /* edge drag in progress */
+    uint8_t     rs_edge;                  /* UI_RS_* mask of the grabbed edge(s) */
+    int32_t     rs_mx, rs_my;             /* mouse position at grab */
+    int32_t     rs_x, rs_y;               /* window rect at grab */
+    uint32_t    rs_w, rs_h;
     int32_t     drag_off_x, drag_off_y;
 
     bool        minimized;    
@@ -1175,6 +1203,7 @@ typedef struct {
 
 
     uint32_t    redraw_gen;
+    bool        ub_on;                    /* compositor: the app draws into its own buffer (see ui_win_ub_*) */
 } ui_window_t;
 
 static ui_window_t g_windows[UI_MAX_WINDOWS];
@@ -1271,6 +1300,41 @@ void ui_flip_userspace_windows(void) {
 static void ui_win_draw(int id);
 static void ui_win_save_bg(int id, int32_t wx, int32_t wy);
 static void ui_win_restore_bg(int id, int32_t wx, int32_t wy);
+
+/* ---------------------------------------------------------------------------------------------
+ *  Ghost sweep.  User-space windows draw straight into the shared surface.  When the kernel moves,
+ *  resizes, minimizes or closes such a window it puts the saved desktop back under the old rectangle,
+ *  but an app that was interrupted in the middle of a frame (timer tick, or running on another CPU)
+ *  finishes that frame afterwards - at the OLD position and size - and leaves a "ghost" nobody repaints.
+ *  So the clean background of the old rectangle is kept for a few ticks and put back again, outside the
+ *  window's present rectangle, once the app has noticed the new geometry.
+ * --------------------------------------------------------------------------------------------- */
+#define UI_GHOSTS 96
+typedef struct { bool used; int win; int32_t x, y; uint32_t w, h; uint8_t *bg; uint8_t age; } ui_ghost_t;
+static ui_ghost_t g_ghosts[UI_GHOSTS];
+
+/* Takes over win->saved_bg (the clean background of the old rectangle); call right after ui_win_restore_bg(). */
+static void ui_ghost_take(int id, int32_t ox, int32_t oy, uint32_t ow, uint32_t oh) {
+    ui_window_t *win = &g_windows[id];
+    if (win->owner_pid < 0 || win->ub_on) return;                 /* kernel windows are drawn by the kernel; buffer windows never write to the screen */
+    bool covered = false;                                         /* is another window under the old rectangle? */
+    for (int k = 0; k < (int)UI_MAX_WINDOWS; k++) {
+        const ui_window_t *o = &g_windows[k];
+        if (k == id || !o->used || !o->open || o->minimized) continue;
+        if (ox < o->x + (int32_t)o->w && ox + (int32_t)ow > o->x && oy < o->y + (int32_t)o->h && oy + (int32_t)oh > o->y) { covered = true; break; }
+    }
+    for (int i = 0; i < UI_GHOSTS; i++) {
+        if (g_ghosts[i].used) continue;
+        g_ghosts[i].used = true; g_ghosts[i].win = id;
+        g_ghosts[i].x = ox; g_ghosts[i].y = oy; g_ghosts[i].w = ow; g_ghosts[i].h = oh;
+        g_ghosts[i].age = 0;
+        if (covered && win->saved_bg) { g_ghosts[i].bg = win->saved_bg; win->saved_bg = NULL; }   /* needed to bring the other window back */
+        else g_ghosts[i].bg = NULL;                                                              /* free desktop: the wallpaper cache is enough */
+        return;
+    }
+}
+
+static void ui_ghost_tick(void);
 
  
 
@@ -1575,6 +1639,8 @@ int ui_clock_tick(void) {
     if (!g_fb.width || !g_fb.height) return 0;
 
     static int last_h = -1, last_m = -1, last_s = -1;
+    static unsigned s_div = 0;
+    if ((s_div++ % 10u) != 0) return 0;              /* the seconds only change once a second: poll at 10 Hz */
     int hh, mm, ss;
     rtc_get_msk(&hh, &mm, &ss);
 
@@ -1752,6 +1818,7 @@ static void tb_fill_bg(int32_t x, int32_t y, uint32_t w, uint32_t h) {
 #define TB_NET_SLOT_W   44u
 #define TB_NET_ICON_SZ  22u
 static png_image_t g_tb_start_img;
+static png_image_t g_tb_start_dark_img;             /* FexoxStartDark.png for dark themes */
 static png_image_t g_tb_pin_img[TB_PIN_COUNT];
 static int         g_tb_assets = 0;                 /* 0 = not tried yet */
 static int         g_tb_hover = -1;                 /* -1 none, 0..TB_PIN_COUNT-1 pinned, TB_HOVER_START */
@@ -1767,6 +1834,8 @@ static void tb_load_assets(void) {
     g_tb_assets = 1;
     g_tb_start_img.pixels = NULL;
     if (!fxapp_load_png_asset("FexoxStart.png", 1024, 1024, &g_tb_start_img)) g_tb_start_img.pixels = NULL;
+    g_tb_start_dark_img.pixels = NULL;
+    if (!fxapp_load_png_asset("FexoxStartDark.png", 1024, 1024, &g_tb_start_dark_img)) g_tb_start_dark_img.pixels = NULL;
     g_tb_net_img[0].pixels = g_tb_net_img[1].pixels = NULL;
     if (!fxapp_load_png_asset("Net.png", 1024, 1024, &g_tb_net_img[0])) g_tb_net_img[0].pixels = NULL;
     if (!fxapp_load_png_asset("NetConnect.png", 1024, 1024, &g_tb_net_img[1])) g_tb_net_img[1].pixels = NULL;
@@ -1888,11 +1957,12 @@ static void ui_draw_menu_button(int32_t panel_y) {
     int32_t bx = MENU_BTN_X, by = panel_y;
     uint32_t bw = MENU_BTN_W, bh = MENU_BTN_H;
     tb_fill_bg(bx, by, bw, bh);
-    if (g_tb_start_img.pixels) {
+    const png_image_t *simg = (ui_theme_dark() && g_tb_start_dark_img.pixels) ? &g_tb_start_dark_img : &g_tb_start_img;
+    if (simg->pixels) {
         uint32_t ih = TB_START_SZ;
-        uint32_t iw = (uint32_t)((uint64_t)g_tb_start_img.width * ih / g_tb_start_img.height);
-        if (iw > bw - 12u) { iw = bw - 12u; ih = (uint32_t)((uint64_t)g_tb_start_img.height * iw / g_tb_start_img.width); }
-        tb_blit_scaled(&g_tb_start_img, bx + (int32_t)(bw - iw) / 2, by + (int32_t)(bh - ih) / 2 + 1, iw, ih);
+        uint32_t iw = (uint32_t)((uint64_t)simg->width * ih / simg->height);
+        if (iw > bw - 12u) { iw = bw - 12u; ih = (uint32_t)((uint64_t)simg->height * iw / simg->width); }
+        tb_blit_scaled(simg, bx + (int32_t)(bw - iw) / 2, by + (int32_t)(bh - ih) / 2 + 1, iw, ih);
     } else {
         int32_t tx = bx + (int32_t)(bw / 2u) - (int32_t)(4u * FB_FONT_W / 2u);
         int32_t ty = by + (int32_t)((bh - FB_FONT_H) / 2u);
@@ -1903,14 +1973,80 @@ static void ui_draw_menu_button(int32_t panel_y) {
     tb_draw_pinned(panel_y);
 }
 
-static void tb_launch_pinned(int i, int32_t panel_y) {
+/* A launch is in progress (elf64_spawn takes a while and runs from the timer interrupt):
+   a second launch request that arrives meanwhile is dropped instead of spawning another copy. */
+static volatile int g_launch_busy = 0;
+/* ---- deferred jobs ----------------------------------------------------------------------
+   ui_tick() runs inside the 100 Hz timer interrupt (sched_tick).  Spawning a program or writing
+   /etc/desktop.cfg there does file I/O: if the interrupted thread (fhfs-sync, the main thread...)
+   holds the FS / block-device lock, the interrupt waits for it forever and nothing launches any more.
+   So the interrupt only POSTS the job; the kernel thread "ui-jobs" runs it in normal context. */
+extern int  sched_create_kthread(void (*fn)(void *), void *arg, const char *name, int prio);
+extern void sched_sleep_ns(uint64_t ns);
+enum { UIJ_PINNED = 1, UIJ_SPAWN, UIJ_SAVE, UIJ_SAVE2 };
+typedef struct { int kind, i; int32_t py; const char *tag, *path, *title; int32_t *tidp; } ui_job_t;
+#define UI_JOBQ 8
+static ui_job_t g_jobq[UI_JOBQ];
+static volatile uint32_t g_job_head = 0, g_job_tail = 0;
+static volatile int g_job_worker_up = 0;
+static void tb_launch_pinned_now(int i, int32_t panel_y);
+static void di_spawn_now(const char *tag, const char *path, const char *title, int32_t *tidp);
+static void di_save_now(void);
+static void di_lists_save_now(void);
+static void ui_job_run(const ui_job_t *j) {
+    switch (j->kind) {
+    case UIJ_PINNED: tb_launch_pinned_now(j->i, j->py); break;
+    case UIJ_SPAWN:  di_spawn_now(j->tag, j->path, j->title, j->tidp); break;
+    case UIJ_SAVE:   { uint64_t fl = fm_io_cli(); di_save_now(); fm_io_sti(fl); } break;
+    case UIJ_SAVE2:  { uint64_t fl = fm_io_cli(); di_lists_save_now(); fm_io_sti(fl); } break;
+    default: break;
+    }
+}
+static void ui_job_post(const ui_job_t *j) {
+    if (!g_job_worker_up) { ui_job_run(j); return; }           /* early boot: no scheduler yet */
+    if (g_job_head - g_job_tail >= UI_JOBQ) { DBG_MSG("UI", "job queue full, request dropped"); return; }
+    g_jobq[g_job_head % UI_JOBQ] = *j;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    g_job_head++;
+}
+static void ui_job_post_pinned(int i, int32_t py) { ui_job_t j = { UIJ_PINNED, i, py, 0, 0, 0, 0 }; ui_job_post(&j); }
+static void ui_job_post_spawn(const char *tag, const char *path, const char *title, int32_t *tidp) {
+    ui_job_t j = { UIJ_SPAWN, 0, 0, tag, path, title, tidp }; ui_job_post(&j);
+}
+static void ui_job_post_save(void) { ui_job_t j = { UIJ_SAVE, 0, 0, 0, 0, 0, 0 }; ui_job_post(&j); }
+static void ui_job_post_lists(void) { ui_job_t j = { UIJ_SAVE2, 0, 0, 0, 0, 0, 0 }; ui_job_post(&j); }
+static void ui_job_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        while (g_job_tail != g_job_head) {
+            ui_job_t j = g_jobq[g_job_tail % UI_JOBQ];
+            g_job_tail++;
+            ui_job_run(&j);
+        }
+        sched_sleep_ns(5000000ULL);
+    }
+}
+/* call once after sched_init() */
+void ui_jobs_start(void) {
+    if (g_job_worker_up) return;
+    if (sched_create_kthread(ui_job_worker, NULL, "ui-jobs", 0) >= 0) g_job_worker_up = 1;
+    else DBG_MSG("UI", "ui-jobs thread not started, launching from the interrupt as before");
+}
+#define tb_launch_pinned(i, py)  ui_job_post_pinned((i), (py))
+#define di_spawn(...)            ui_job_post_spawn(__VA_ARGS__)
+#define di_save()                ui_job_post_save()
+
+static void tb_launch_pinned_now(int i, int32_t panel_y) {
     if (i < 0 || i >= TB_PIN_COUNT) return;
     int32_t *tidp = (i == 0) ? &g_mypc_tid : &g_calc_running_tid;
-    if (*tidp >= 0 && sched_task_alive((uint32_t)*tidp)) return;          /* already running */
+    if (*tidp >= 0 && sched_task_alive((uint32_t)*tidp)) { DBG_VAL("UI", "launch skipped: already running, tid", (uint64_t)(int64_t)*tidp); return; }
+    if (g_launch_busy) { DBG_VAL("UI", "launch ignored: another launch is in progress, busy", (uint64_t)g_launch_busy); return; }
+    g_launch_busy = 1;
     dbg_puts("[UI] taskbar: launch "); dbg_puts(g_tb_pin_elf[i]); dbg_puts("\n");
     uint64_t fl = fm_io_cli();
     int tid = elf64_spawn(g_tb_pin_elf[i], i == 0 ? "My Computer" : g_calc_title, 0);
     fm_io_sti(fl);
+    g_launch_busy = 0;
     *tidp = tid;
     fexox_os_dbg_spawn_rc = tid;
     DBG_RC("UI", "pinned app: elf64_spawn rc", tid);
@@ -1998,93 +2134,25 @@ static inline uint8_t fxapp_blend_chan(uint8_t src, uint8_t dst, uint8_t a) {
 }
 
  
-static void icon_rect(int32_t *ix, int32_t *iy) {
-    *ix = (int32_t)g_fb.width - FXAPP_ICON_MARGIN - (int32_t)FXAPP_ICON_W;
-    *iy = FXAPP_ICON_MARGIN;
+static void icon_rect(int32_t *ix, int32_t *iy)          { di_pos(0, ix, iy); }   /* My Computer */
+static void calc_icon_rect(int32_t *ix, int32_t *iy)     { di_pos(1, ix, iy); }   /* Calculator  */
+static void syslogs_icon_rect(int32_t *ix, int32_t *iy)  { di_pos(2, ix, iy); }
+static void browser_icon_rect(int32_t *ix, int32_t *iy)  { di_pos(3, ix, iy); }
+static void musl_icon_rect(int32_t *ix, int32_t *iy)     { di_pos(4, ix, iy); }
+static int ui_desktop_icon_at(int32_t x, int32_t y) {
+    for (int i = 0; i < g_di_n; i++) {
+        if (g_di_hidden[i]) continue;
+        int32_t icx, icy;
+        di_pos(i, &icx, &icy);
+        if (point_in_rect(x, y, icx - FXAPP_ICON_HALO_PAD, icy - FXAPP_ICON_HALO_PAD,
+                          FXAPP_ICON_W + 2u * FXAPP_ICON_HALO_PAD, FXAPP_ICON_H + 2u * FXAPP_ICON_HALO_PAD))
+            return i;
+    }
+    return -1;
 }
-
- 
-
-
-static void calc_icon_rect(int32_t *ix, int32_t *iy) {
-    int32_t mx, my;
-    icon_rect(&mx, &my);
-    *ix = mx;
-    *iy = my + (int32_t)FXAPP_ICON_H + 40;
-}
-
- 
-
-static void syslogs_icon_rect(int32_t *ix, int32_t *iy) {
-    int32_t cx, cy;
-    calc_icon_rect(&cx, &cy);
-    *ix = cx;
-    *iy = cy + (int32_t)FXAPP_ICON_H + 40;
-}
-
- 
-static void browser_icon_rect(int32_t *ix, int32_t *iy) {
-    int32_t sx, sy;
-    syslogs_icon_rect(&sx, &sy);
-    *ix = sx;
-    *iy = sy + (int32_t)FXAPP_ICON_H + 40;
-}
-
-static void musl_icon_rect(int32_t *ix, int32_t *iy) {
-    int32_t bx, by;
-    browser_icon_rect(&bx, &by);
-    *ix = bx;
-    *iy = by + (int32_t)FXAPP_ICON_H + 40;
-}
-
- 
-
-
-
-
 static bool ui_point_over_any_desktop_icon(int32_t x, int32_t y) {
-    int32_t icx, icy;
-
-    icon_rect(&icx, &icy);
-    if (point_in_rect(x, y,
-                       icx - FXAPP_ICON_HALO_PAD, icy - FXAPP_ICON_HALO_PAD,
-                       FXAPP_ICON_W + 2u * FXAPP_ICON_HALO_PAD,
-                       FXAPP_ICON_H + 2u * FXAPP_ICON_HALO_PAD))
-        return true;
-
-    calc_icon_rect(&icx, &icy);
-    if (point_in_rect(x, y,
-                       icx - FXAPP_ICON_HALO_PAD, icy - FXAPP_ICON_HALO_PAD,
-                       FXAPP_ICON_W + 2u * FXAPP_ICON_HALO_PAD,
-                       FXAPP_ICON_H + 2u * FXAPP_ICON_HALO_PAD))
-        return true;
-
-    syslogs_icon_rect(&icx, &icy);
-    if (point_in_rect(x, y,
-                       icx - FXAPP_ICON_HALO_PAD, icy - FXAPP_ICON_HALO_PAD,
-                       FXAPP_ICON_W + 2u * FXAPP_ICON_HALO_PAD,
-                       FXAPP_ICON_H + 2u * FXAPP_ICON_HALO_PAD))
-        return true;
-
-    browser_icon_rect(&icx, &icy);
-    if (point_in_rect(x, y,
-                       icx - FXAPP_ICON_HALO_PAD, icy - FXAPP_ICON_HALO_PAD,
-                       FXAPP_ICON_W + 2u * FXAPP_ICON_HALO_PAD,
-                       FXAPP_ICON_H + 2u * FXAPP_ICON_HALO_PAD))
-        return true;
-
-    musl_icon_rect(&icx, &icy);
-    if (point_in_rect(x, y,
-                       icx - FXAPP_ICON_HALO_PAD, icy - FXAPP_ICON_HALO_PAD,
-                       FXAPP_ICON_W + 2u * FXAPP_ICON_HALO_PAD,
-                       FXAPP_ICON_H + 2u * FXAPP_ICON_HALO_PAD))
-        return true;
-
-    return false;
+    return ui_desktop_icon_at(x, y) >= 0;
 }
-
- 
-
 static void fxapp_blit_png(int32_t x, int32_t y, const png_image_t *img) {
     uint32_t w = img->width, h = img->height;
     for (uint32_t row = 0; row < h; row++) {
@@ -3311,6 +3379,113 @@ static void ui_win_blit_captured(int id, int32_t wx, int32_t wy) {
 
 
 
+/* ---------------------------------------------------------------------------------------------
+ *  Window compositor, step 1: private pixel buffers for user-space windows.
+ *
+ *  A window that asked for a buffer (SYS_WIN_GET_BUFFER) draws into memory of its own, never into the
+ *  shared screen surface, so it can no longer scribble over the desktop, over a window that lies above it
+ *  or over a hidden window.  When the app says "frame done" (SYS_WIN_PRESENT) - and whenever the kernel
+ *  redraws the window - the kernel copies the buffer into the surface, skipping everything that a window
+ *  with a higher slot number covers.  Pitch and capacity of the buffer are fixed for the life of the slot,
+ *  so a resize only changes how much of it is used and the app's mapping never moves.
+ *  Windows that did not ask for a buffer keep the old direct-surface behaviour.
+ * --------------------------------------------------------------------------------------------- */
+#define UI_UB_MAX_BYTES (16u * 1024u * 1024u)
+typedef struct { uint8_t *ptr; uint32_t pitch, cap_w, cap_h; uint64_t bytes; int32_t mapped_pid; } ui_ub_t;
+static ui_ub_t g_ub[UI_MAX_WINDOWS];
+
+typedef struct { uint8_t *ptr; uint32_t pitch, cap_w, cap_h; uint64_t bytes; } ui_ub_info_t;
+
+/* Makes sure slot `id` has its buffer (allocated on first use, recycled between windows of the slot). */
+int ui_win_ub_acquire(int id, ui_ub_info_t *out) {
+    if (id < 0 || id >= (int)UI_MAX_WINDOWS || !out) return -1;
+    ui_window_t *win = &g_windows[id];
+    if (!win->used || !win->open || g_fb.bytes_pp != 4) return -1;
+    ui_ub_t *u = &g_ub[id];
+    if (!u->ptr) {
+        uint32_t cw = g_fb.width < 1024u ? 1024u : (g_fb.width > 4096u ? 4096u : g_fb.width);
+        uint32_t ch = g_fb.height < 768u ? 768u : g_fb.height;
+        uint32_t pitch = cw * 4u, rows = UI_UB_MAX_BYTES / pitch;
+        if (ch > rows) ch = rows;
+        uint64_t bytes = (uint64_t)pitch * ch;
+        uint8_t *p = (uint8_t *)kmalloc(bytes);
+        if (!p) return -1;
+        memset(p, 0, bytes);
+        u->ptr = p; u->pitch = pitch; u->cap_w = cw; u->cap_h = ch; u->bytes = bytes; u->mapped_pid = 0;
+    }
+    win->ub_on = true;
+    out->ptr = u->ptr; out->pitch = u->pitch; out->cap_w = u->cap_w; out->cap_h = u->cap_h; out->bytes = u->bytes;
+    return 0;
+}
+int ui_win_ub_info(int id, uint64_t *kva, uint32_t *pitch, uint32_t *cap_w, uint32_t *cap_h, uint64_t *bytes) {
+    ui_ub_info_t i;
+    if (ui_win_ub_acquire(id, &i) != 0) return -1;
+    *kva = (uint64_t)(uintptr_t)i.ptr; *pitch = i.pitch; *cap_w = i.cap_w; *cap_h = i.cap_h; *bytes = i.bytes;
+    return 0;
+}
+int32_t ui_win_ub_mapped_pid(int id) { return (id >= 0 && id < (int)UI_MAX_WINDOWS) ? g_ub[id].mapped_pid : 0; }
+void    ui_win_ub_set_mapped(int id, int32_t pid) { if (id >= 0 && id < (int)UI_MAX_WINDOWS) g_ub[id].mapped_pid = pid; }
+bool    ui_win_ub_active(int id) { return id >= 0 && id < (int)UI_MAX_WINDOWS && g_windows[id].used && g_windows[id].ub_on; }
+
+/* run of pixels starting at x on row sy that is (not) covered by a window ABOVE slot `self` */
+static int32_t ub_run(int32_t x, int32_t sy, int self, bool *covered) {
+    int32_t end = 0x7FFFFFFF; bool cov = false;
+    for (int i = self + 1; i < (int)UI_MAX_WINDOWS; i++) {
+        const ui_window_t *w = &g_windows[i];
+        if (!w->used || !w->open || w->minimized) continue;
+        if (sy < w->y || sy >= w->y + (int32_t)w->h) continue;
+        int32_t l = w->x, r = w->x + (int32_t)w->w;
+        if (x >= l && x < r) { cov = true; if (r < end) end = r; }
+        else if (l > x && l < end) end = l;
+    }
+    *covered = cov;
+    return end;
+}
+
+/* Copies a rectangle (client coordinates) of the window's buffer to the screen surface. */
+void ui_win_ub_present(int id, int32_t rx, int32_t ry, int32_t rw, int32_t rh) {
+    if (id < 0 || id >= (int)UI_MAX_WINDOWS) return;
+    ui_window_t *win = &g_windows[id];
+    ui_ub_t *u = &g_ub[id];
+    if (!win->used || !win->open || win->minimized || !win->ub_on || !u->ptr) return;
+    if (g_fb.mode != FB_MODE_LINEAR || g_fb.bytes_pp != 4) return;
+    int32_t cx = win->x, cy = win->y + (int32_t)UI_WIN_TITLEBAR_H;
+    int32_t cw = (int32_t)win->w, ch = (int32_t)win->h - (int32_t)UI_WIN_TITLEBAR_H;
+    if (cw > (int32_t)u->cap_w) cw = (int32_t)u->cap_w;
+    if (ch > (int32_t)u->cap_h) ch = (int32_t)u->cap_h;
+    if (rx < 0) { rw += rx; rx = 0; }
+    if (ry < 0) { rh += ry; ry = 0; }
+    if (rw > cw - rx) rw = cw - rx;
+    if (rh > ch - ry) rh = ch - ry;
+    if (rw <= 0 || rh <= 0) return;
+    uint8_t *dst = draw_buf();
+    int32_t sw = (int32_t)g_fb.width, sh = (int32_t)g_fb.height;
+    int32_t fx0 = 0x7FFFFFFF, fy0 = 0x7FFFFFFF, fx1 = -1, fy1 = -1;
+    /* the timer interrupt moves / resizes windows: it must not do that half-way through this copy */
+    uint64_t irq_fl; __asm__ volatile ("pushfq; popq %0; cli" : "=r"(irq_fl) :: "memory");
+    for (int32_t row = 0; row < rh; row++) {
+        int32_t sy = cy + ry + row;
+        if (sy < 0 || sy >= sh) continue;
+        int32_t x = cx + rx, xe = cx + rx + rw;
+        if (x < 0) x = 0;
+        if (xe > sw) xe = sw;
+        while (x < xe) {
+            bool cov; int32_t e = ub_run(x, sy, id, &cov); if (e > xe) e = xe;
+            if (!cov) {
+                memcpy(dst + (uint64_t)sy * g_fb.pitch + (uint64_t)x * 4u,
+                       u->ptr + (uint64_t)(ry + row) * u->pitch + (uint64_t)(x - cx) * 4u, (uint64_t)(e - x) * 4u);
+                if (x < fx0) fx0 = x;
+                if (e > fx1) fx1 = e;
+                if (sy < fy0) fy0 = sy;
+                if (sy + 1 > fy1) fy1 = sy + 1;
+            }
+            x = e;
+        }
+    }
+    if (irq_fl & 0x200u) __asm__ volatile ("sti" ::: "memory");
+    if (fx1 > fx0 && fy1 > fy0) fb_flip_rect(fx0, fy0, (uint32_t)(fx1 - fx0), (uint32_t)(fy1 - fy0));
+}
+
 static void ui_win_draw(int id) {
     ui_window_t *win = &g_windows[id];
     int32_t wx = win->x, wy = win->y;
@@ -3359,6 +3534,7 @@ static void ui_win_draw(int id) {
                        my + (int32_t)((UI_WIN_MIN_SZ - FB_FONT_H) / 2u),
                        "_", FB_WHITE, 0x606060U);
     }
+    if (win->ub_on) ui_win_ub_present(id, 0, 0, 0x7FFFFFFF, 0x7FFFFFFF);   /* the app's own pixels, clipped by windows above */
 }
 
 static void ui_taskbar_app_btn_rect(int slot_idx, int32_t panel_y,
@@ -3464,6 +3640,7 @@ int ui_win_create(const char *title, uint32_t w, uint32_t h, int32_t owner_pid) 
 
     ui_window_t *win = &g_windows[id];
     memset(win, 0, sizeof(*win));
+    if (g_ub[id].ptr) { memset(g_ub[id].ptr, 0, g_ub[id].bytes); g_ub[id].mapped_pid = 0; }
     win->used = true;
     win->owner_pid = owner_pid;
     win->w = w;
@@ -3625,10 +3802,16 @@ bool ui_win_get_rect(int win_id, int32_t *out_x, int32_t *out_y,
     if (!win->used || !win->open) return false;
     if (win->h <= UI_WIN_TITLEBAR_H) return false;
 
+    /* A minimized window must not be drawn into: the user process writes straight into the shared
+       surface, and the kernel does not present (or repair) tiles of a hidden window.  Report an
+       empty rectangle; apps skip drawing while w == 0 and redraw when it comes back. */
+    /* While the user drags or resizes the window the kernel moves/redraws it itself: an app that keeps drawing
+       frames at an ever older rectangle is what leaves ghosts behind (a frame can take longer than a tick). */
+    bool hidden = win->minimized || ((win->dragging || win->resizing) && !win->ub_on);
     if (out_x) *out_x = win->x;
     if (out_y) *out_y = win->y + (int32_t)UI_WIN_TITLEBAR_H;
-    if (out_w) *out_w = win->w;
-    if (out_h) *out_h = win->h - UI_WIN_TITLEBAR_H;
+    if (out_w) *out_w = hidden ? 0u : win->w;
+    if (out_h) *out_h = hidden ? 0u : win->h - UI_WIN_TITLEBAR_H;
     if (out_redraw_gen) *out_redraw_gen = win->redraw_gen;
     return true;
 }
@@ -3641,9 +3824,11 @@ int ui_win_close(int win_id) {
     DBG_VAL("WIN", "ui_win_close: id", (uint64_t)win_id);
     DBG_RC("WIN", "ui_win_close: owner_pid", win->owner_pid);
     ui_win_restore_bg(win_id, win->x, win->y);
+    ui_ghost_take(win_id, win->x, win->y, win->w, win->h);
     ui_focus_release(win_id);
     win->open = false;
     win->dragging = false;
+    win->resizing = false;
     if (win->saved_bg) { kfree(win->saved_bg); win->saved_bg = NULL; }
     if (win->content_bak) { kfree(win->content_bak); win->content_bak = NULL; }
     win->used = false;
@@ -3668,6 +3853,7 @@ static int ui_win_move_ex(int win_id, int32_t x, int32_t y, bool do_flip) {
 
     ui_win_capture(win_id, win->x, win->y);    
     ui_win_restore_bg(win_id, win->x, win->y);
+    ui_ghost_take(win_id, win->x, win->y, win->w, win->h);
     win->x = x;
     win->y = y;
     ui_win_save_bg(win_id, win->x, win->y);
@@ -3706,6 +3892,7 @@ static void ui_win_minimize(int id) {
 
     ui_win_capture(id, win->x, win->y);
     ui_win_restore_bg(id, win->x, win->y);
+    ui_ghost_take(id, win->x, win->y, win->w, win->h);
     win->minimized = true;
     win->dragging = false;
     ui_focus_release(id);
@@ -3755,6 +3942,7 @@ static void ui_win_toggle_maximize(int id) {
     int32_t panel_y = ui_taskbar_panel_y();
 
     ui_win_restore_bg(id, win->x, win->y);
+    ui_ghost_take(id, win->x, win->y, win->w, win->h);
     if (win->saved_bg) { kfree(win->saved_bg); win->saved_bg = NULL; }
     if (win->content_bak) { kfree(win->content_bak); win->content_bak = NULL; }
      
@@ -3789,6 +3977,118 @@ static void ui_win_toggle_maximize(int id) {
     if (id == g_theme_win_id) theme_win_draw(id);
     if (id == g_fmdlg_win_id) fmdlg_draw(id);
     fb_flip();
+}
+
+/* ------------------------- resize by dragging an edge ------------------------- */
+
+/* every normal window can be resized (kernel windows keep their layout anchored to the top-left) */
+static bool ui_win_resizable(int id) {
+    const ui_window_t *w = &g_windows[id];
+    if (!w->used || !w->open || w->minimized || w->maximized) return false;
+    return true;
+}
+
+/* which edge(s) of window `id` are under (x,y); 0 = none.  Titlebar buttons win over the edge. */
+static uint8_t ui_win_edge_at(int id, int32_t x, int32_t y) {
+    const ui_window_t *w = &g_windows[id];
+    const int32_t g = UI_WIN_RESIZE_GRAB;
+    const int32_t r = w->x + (int32_t)w->w, b = w->y + (int32_t)w->h;
+    if (x < w->x || y < w->y || x >= r || y >= b) return 0;
+
+    int32_t cx, cy, ex, ey, mx, my;
+    ui_win_btn_rects(w, &cx, &cy, &ex, &ey, &mx, &my);
+    if (point_in_rect(x, y, cx, cy, UI_WIN_CLOSE_SZ,  UI_WIN_CLOSE_SZ))  return 0;
+    if (point_in_rect(x, y, ex, ey, UI_WIN_EXPAND_SZ, UI_WIN_EXPAND_SZ)) return 0;
+    if (point_in_rect(x, y, mx, my, UI_WIN_MIN_SZ,    UI_WIN_MIN_SZ))    return 0;
+
+    uint8_t e = 0;
+    if      (x <  w->x + g) e |= UI_RS_L;
+    else if (x >= r - g)    e |= UI_RS_R;
+    if      (y <  w->y + g) e |= UI_RS_T;
+    else if (y >= b - g)    e |= UI_RS_B;
+    return e;
+}
+
+/* same job as ui_win_toggle_maximize: give the window a new rect, rebuild bg copies, redraw.
+   User-space windows see the new size through SYS_WIN_GET_RECT (w/h + redraw_gen) and repaint. */
+static void ui_win_set_geometry(int id, int32_t nx, int32_t ny, uint32_t nw, uint32_t nh) {
+    ui_window_t *win = &g_windows[id];
+    ui_win_restore_bg(id, win->x, win->y);
+    ui_ghost_take(id, win->x, win->y, win->w, win->h);
+    if (win->saved_bg)    { kfree(win->saved_bg);    win->saved_bg = NULL; }
+    if (win->content_bak) { kfree(win->content_bak); win->content_bak = NULL; }
+
+    win->x = nx; win->y = ny; win->w = nw; win->h = nh;
+    win->redraw_gen++;
+
+    ui_win_save_bg(id, win->x, win->y);
+    ui_win_draw(id);
+    if (id == g_fxapp_win_id) fm_draw(id);
+    if (id == g_theme_win_id) theme_win_draw(id);
+    if (id == g_fmdlg_win_id) fmdlg_draw(id);
+    /* no fb_flip() here: ui_tick() flips every frame while the button is held */
+}
+
+/* Called every mouse tick before the titlebar/drag logic.  Returns true when the event was
+   consumed by a resize (grab, drag or release), so the caller must not start a window drag. */
+static bool ui_win_resize_handle(int32_t x, int32_t y, bool left_now, bool left_click, int32_t panel_y) {
+    /* a resize in progress */
+    for (int i = 0; i < (int)UI_MAX_WINDOWS; i++) {
+        ui_window_t *w = &g_windows[i];
+        if (!w->resizing) continue;
+        if (!w->used || !w->open || w->minimized || w->maximized) { w->resizing = false; return false; }
+        ui_cursor_set_shape(1);
+
+        int32_t dx = x - w->rs_mx, dy = y - w->rs_my;
+        int32_t nx = w->rs_x, ny = w->rs_y;
+        int32_t nr = w->rs_x + (int32_t)w->rs_w, nb = w->rs_y + (int32_t)w->rs_h;
+        const int32_t minw = (int32_t)UI_WIN_MIN_W, minh = (int32_t)UI_WIN_MIN_H;
+        const int32_t fbw = (int32_t)g_fb.width;
+
+        if (w->rs_edge & UI_RS_L) { nx += dx; if (nx < 0) nx = 0; if (nr - nx < minw) nx = nr - minw; }
+        if (w->rs_edge & UI_RS_R) { nr += dx; if (nr > fbw) nr = fbw; if (nr - nx < minw) nr = nx + minw; }
+        if (w->rs_edge & UI_RS_T) { ny += dy; if (ny < 0) ny = 0; if (nb - ny < minh) ny = nb - minh; }
+        if (w->rs_edge & UI_RS_B) { nb += dy; if (nb > panel_y) nb = panel_y; if (nb - ny < minh) nb = ny + minh; }
+
+        bool changed = (nx != w->x || ny != w->y || (uint32_t)(nr - nx) != w->w || (uint32_t)(nb - ny) != w->h);
+        if (!left_now) {                                   /* released: put the final size on screen */
+            w->resizing = false;
+            if (changed) ui_win_set_geometry(i, nx, ny, (uint32_t)(nr - nx), (uint32_t)(nb - ny));
+            fb_flip();
+            return true;
+        }
+        if (changed) {
+            /* every step copies the window twice and the app repaints it: ~50 steps/s are plenty */
+            static uint32_t s_rs_tick = 0;
+            if ((s_rs_tick++ & 1u) == 0)
+                ui_win_set_geometry(i, nx, ny, (uint32_t)(nr - nx), (uint32_t)(nb - ny));
+        }
+        return true;
+    }
+
+    /* hover / start a resize: prefer the focused window, then the highest slot */
+    if (left_now && !left_click) { ui_cursor_set_shape(0); return false; }   /* button held elsewhere */
+    int pick = -1; uint8_t edge = 0;
+    if (g_focus_win >= 0 && g_focus_win < (int)UI_MAX_WINDOWS && ui_win_resizable(g_focus_win)) {
+        edge = ui_win_edge_at(g_focus_win, x, y);
+        if (edge) pick = g_focus_win;
+    }
+    for (int i = (int)UI_MAX_WINDOWS - 1; i >= 0 && pick < 0; i--) {
+        if (!ui_win_resizable(i)) continue;
+        edge = ui_win_edge_at(i, x, y);
+        if (edge) pick = i;
+    }
+    ui_cursor_set_shape(pick >= 0 ? 1 : 0);          /* resize.png while the pointer sits on an edge */
+    if (pick < 0 || !left_click) return false;
+
+    ui_window_t *w = &g_windows[pick];
+    w->resizing = true;
+    w->dragging = false;
+    w->rs_edge = edge;
+    w->rs_mx = x; w->rs_my = y;
+    w->rs_x = w->x; w->rs_y = w->y; w->rs_w = w->w; w->rs_h = w->h;
+    ui_focus_set(pick);
+    return true;
 }
 
 void ui_win_close_all_owned_by(int32_t owner_pid) {
@@ -4183,6 +4483,37 @@ int fb_set_display_mode(uint32_t w, uint32_t h, int rotation, int filter, int fi
 
 
 
+/* ---- API for the user-mode Settings app (Syscall.c: SYS_DISPLAY_MODE_AT / SYS_THEME_GET / SYS_THEME_SET) ---- */
+int fb_mode_at(int idx, uint32_t *w, uint32_t *h) {
+    if (idx < 0 || idx >= g_res_count || !w || !h) return -1;
+    *w = g_resolutions[idx].w;
+    *h = g_resolutions[idx].h;
+    return 0;
+}
+int fb_theme_count(void)   { return UI_THEME_COUNT; }
+int fb_theme_current(void) { return g_theme_idx; }
+int fb_theme_info(int idx, char *name, size_t n, uint32_t *taskbar, uint32_t *title, uint32_t *popup, uint32_t *text) {
+    if (idx < 0 || idx >= UI_THEME_COUNT || !name || n == 0) return -1;
+    const ui_theme_t *t = &g_themes[idx];
+    size_t i = 0;
+    for (; t->name[i] && i + 1 < n; i++) name[i] = t->name[i];
+    name[i] = '\0';
+    *taskbar = (uint32_t)t->taskbar_bg;
+    *title   = (uint32_t)t->win_titlebar_bg;
+    *popup   = (uint32_t)t->popup_bg;
+    *text    = (uint32_t)t->fg;
+    return 0;
+}
+int fb_theme_set(int idx) {
+    if (idx < 0 || idx >= UI_THEME_COUNT) return -1;
+    apply_theme(idx);
+    for (int i = 0; i < (int)UI_MAX_WINDOWS; i++) {          /* user-space windows repaint themselves */
+        ui_window_t *w = &g_windows[i];
+        if (w->used && w->open) w->redraw_gen++;
+    }
+    return 0;
+}
+
 #define THEME_WIN_W          300u
 #define THEME_WIN_H          276u
 
@@ -4365,6 +4696,14 @@ static void ui_open_theme_window(void) {
     }
 }
 
+/* "Desktop settings" is the user-mode program /APPS/settings.elf (SysApps/Settings.c).  Called from the
+   timer interrupt, so the spawn is only POSTED to the ui-jobs thread; a second click while it runs does nothing.
+   The old built-in window above stays in the code but is not opened any more. */
+static int32_t g_settings_tid = -1;
+static void ui_open_settings(void) {
+    di_spawn("settings", "/APPS/settings.elf", "Desktop Settings", &g_settings_tid);
+}
+
  
 
 
@@ -4385,6 +4724,7 @@ static void ui_open_theme_window(void) {
 
 static bool        g_ctxmenu_open  = false;
 static bool        g_ctxmenu_hover = false;
+static int         g_ctxmenu_icon  = -1;        /* >= 0: menu of that desktop icon ("Delete icon"), -1: desktop menu */
 static int32_t     g_ctxmenu_x = 0, g_ctxmenu_y = 0;
 static fb_color_t *g_ctxmenu_saved_bg = NULL;
 
@@ -4429,7 +4769,7 @@ static void ui_draw_ctxmenu(void) {
 
     int32_t tx = ix + 8;
     int32_t ty = iy + (int32_t)((ih - FB_FONT_H) / 2u);
-    fb_draw_string(tx, ty, "Desktop settings", CTXMENU_ITEM_FG, bg);
+    fb_draw_string(tx, ty, g_ctxmenu_icon >= 0 ? "Delete icon" : "Desktop settings", CTXMENU_ITEM_FG, bg);
 
     fb_flip();
 }
@@ -4457,6 +4797,747 @@ static inline uint64_t dbg_win_tsc_to_ns(uint64_t tsc) {
     return tsc / 3ULL;    
 }
 
+/* ================= desktop icons: movable, snapping to an invisible grid ================= */
+#define DI_COUNT    DI_MAX
+#define DI_CELL_W   104
+#define DI_CELL_H   112
+#define DI_MARGIN   12
+#define DI_DRAG_PX  5
+#define DI_CFG_PATH "/etc/desktop.cfg"
+typedef struct { void (*capture)(void); void (*draw)(bool); bool *hover; } di_def_t;
+static di_def_t g_di_def[DI_COUNT] = {
+    { fxapp_capture_icon_bg,    fxapp_draw_icon,    &g_fxapp_icon_hover   },
+    { calc_capture_icon_bg,     calc_draw_icon,     &g_calc_icon_hover    },
+    { syslogs_capture_icon_bg,  syslogs_draw_icon,  &g_syslogs_icon_hover },
+    { browser_capture_icon_bg,  browser_draw_icon,  &g_browser_icon_hover },
+    { musl_capture_icon_bg,     musl_draw_icon,     &g_musl_icon_hover    },
+};
+/* ======================= extra desktop apps =======================
+   How to add an application to the desktop (no more copy-pasting code):
+     a) drop  APPS/<Name>.fxapp  (name / icon / elf_path, same format as Calculator.fxapp),
+        the .elf and the icon PNG (UI/) onto the data image: it shows up on the next boot, or
+     b) add one line to g_dx_static[] below.
+   Up to DI_EXTRA_MAX extra icons.  They can be dragged around like the others (positions are
+   saved in /etc/desktop.cfg in order: the 5 built-in icons first, then the extras A..Z). */
+typedef struct {
+    bool hover, icon_loaded;
+    char title[FXAPP_NAME_MAX], icon_rel[FXAPP_ICON_MAX], elf[FXAPP_PATH_MAX];
+    png_image_t img;
+    fb_color_t *clean_bg;
+    int32_t tid;
+} di_extra_t;
+static di_extra_t g_dx[DI_EXTRA_MAX];
+static int g_dx_cnt = 0;
+
+static const struct { const char *title, *icon, *elf; } g_dx_static[] = {
+    /* { "My App", "myapp.png", "/APPS/myapp.elf" }, */
+    { "MuslDyn", "", "/APPS/musltest_dyn.elf" },
+    { "ZlibTest", "zlib.png", "/APPS/zlibtest.elf" },      /* icon: UI/zlib.png (optional, else letters) */
+    { "ZlibDyn", "zlib.png", "/APPS/zlibtest_dyn.elf" },      /* MuslTest linked against ld-musl (dynamic) */
+    { 0, 0, 0 }
+};
+
+static void dx_capture(int k) {
+    int32_t x, y; di_pos(DI_BASE_COUNT + k, &x, &y);
+    fxapp_capture_icon_bg_generic(x, y, &g_dx[k].clean_bg);
+}
+static void dx_draw(int k, bool hovered) {
+    int32_t x, y; di_pos(DI_BASE_COUNT + k, &x, &y);
+    char fbk[3] = { '?', 0, 0 };
+    const char *t = g_dx[k].title;
+    if (t[0]) { fbk[0] = t[0]; if (t[1]) fbk[1] = t[1]; }
+    for (int i = 0; i < 2; i++) if (fbk[i] >= 'a' && fbk[i] <= 'z') fbk[i] = (char)(fbk[i] - 32);
+    fxapp_draw_icon_generic(x, y, g_dx[k].clean_bg, hovered, g_dx[k].icon_loaded, &g_dx[k].img, fbk, g_dx[k].title);
+}
+#define DX_FN(n) static void dx_cap_##n(void) { dx_capture(n); } \
+                 static void dx_drw_##n(bool h) { dx_draw(n, h); }
+DX_FN(0) DX_FN(1) DX_FN(2) DX_FN(3) DX_FN(4) DX_FN(5) DX_FN(6) DX_FN(7) DX_FN(8) DX_FN(9) DX_FN(10)
+DX_FN(11) DX_FN(12) DX_FN(13) DX_FN(14) DX_FN(15) DX_FN(16) DX_FN(17) DX_FN(18) DX_FN(19) DX_FN(20)
+DX_FN(21) DX_FN(22) DX_FN(23) DX_FN(24) DX_FN(25) DX_FN(26)
+static void (*const g_dx_cap[DI_EXTRA_MAX])(void) =
+    { dx_cap_0, dx_cap_1, dx_cap_2, dx_cap_3, dx_cap_4, dx_cap_5, dx_cap_6, dx_cap_7, dx_cap_8, dx_cap_9, dx_cap_10,
+      dx_cap_11, dx_cap_12, dx_cap_13, dx_cap_14, dx_cap_15, dx_cap_16, dx_cap_17, dx_cap_18, dx_cap_19, dx_cap_20,
+      dx_cap_21, dx_cap_22, dx_cap_23, dx_cap_24, dx_cap_25, dx_cap_26 };
+static void (*const g_dx_drw[DI_EXTRA_MAX])(bool) =
+    { dx_drw_0, dx_drw_1, dx_drw_2, dx_drw_3, dx_drw_4, dx_drw_5, dx_drw_6, dx_drw_7, dx_drw_8, dx_drw_9, dx_drw_10,
+      dx_drw_11, dx_drw_12, dx_drw_13, dx_drw_14, dx_drw_15, dx_drw_16, dx_drw_17, dx_drw_18, dx_drw_19, dx_drw_20,
+      dx_drw_21, dx_drw_22, dx_drw_23, dx_drw_24, dx_drw_25, dx_drw_26 };
+
+static char dx_lc(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
+static int  dx_cmp_ci(const char *a, const char *b) {
+    while (*a && dx_lc(*a) == dx_lc(*b)) { a++; b++; }
+    return (int)(unsigned char)dx_lc(*a) - (int)(unsigned char)dx_lc(*b);
+}
+static bool dx_has_ext(const char *n) { size_t l = strlen(n); return l > 6 && dx_cmp_ci(n + l - 6, ".fxapp") == 0; }
+
+/* add one extra icon; false = ignored (full, no elf, already on the desktop) */
+static bool dx_add(const char *title, const char *icon, const char *elf) {
+    if (g_dx_cnt >= DI_EXTRA_MAX || !elf || !elf[0]) return false;
+    if (!strcmp(elf, g_calc_elf_path) || !strcmp(elf, g_syslogs_elf_path) ||
+        !strcmp(elf, g_browser_elf_path) || !strcmp(elf, g_musl_elf_path) || !strcmp(elf, "/APPS/mypc.elf")) return false;
+    for (int i = 0; i < g_dx_cnt; i++) if (!strcmp(g_dx[i].elf, elf)) return false;
+    di_extra_t *x = &g_dx[g_dx_cnt];
+    x->hover = false; x->icon_loaded = false; x->clean_bg = NULL; x->tid = -1; x->img.pixels = NULL;
+    strlcpy(x->title, (title && title[0]) ? title : "App", sizeof(x->title));
+    strlcpy(x->icon_rel, icon ? icon : "", sizeof(x->icon_rel));
+    strlcpy(x->elf, elf, sizeof(x->elf));
+    if (x->icon_rel[0] && fxapp_load_png_asset(x->icon_rel, 512, 512, &x->img)) x->icon_loaded = true;
+    g_di_def[DI_BASE_COUNT + g_dx_cnt].capture = g_dx_cap[g_dx_cnt];
+    g_di_def[DI_BASE_COUNT + g_dx_cnt].draw    = g_dx_drw[g_dx_cnt];
+    g_di_def[DI_BASE_COUNT + g_dx_cnt].hover   = &x->hover;
+    g_dx_cnt++;
+    return true;
+}
+
+
+/* ---- user shortcuts (Explorer -> "Create shortcut") and deleted ("hidden") icons ----
+   /etc/shortcuts.cfg      one line per shortcut:  <elf path> TAB <title>   (append-only: icons are only hidden)
+   /etc/desktop_hidden.cfg one line per hidden icon: <elf path>
+   A shortcut is just one more extra slot, so it can be dragged and launched like any other icon.
+   Deleting an icon never touches the program itself, the slot stays (positions in desktop.cfg stay valid). */
+#define SC_CFG_PATH   "/etc/shortcuts.cfg"
+#define HID_CFG_PATH  "/etc/desktop_hidden.cfg"
+#define DI_KEY_MAX    128
+#define DI_TITLE_MAX  40
+static struct { char elf[DI_KEY_MAX]; char title[DI_TITLE_MAX]; } g_usc[DI_EXTRA_MAX];
+static int  g_usc_cnt = 0;
+static char g_hid_keys[DI_MAX][DI_KEY_MAX];
+static int  g_hid_cnt = 0;
+static char g_lists_buf[DI_MAX * (DI_KEY_MAX + DI_TITLE_MAX + 8)];
+
+static const char *di_key(int idx) {
+    switch (idx) {
+    case 0: return g_tb_pin_elf[0];
+    case 1: return g_tb_pin_elf[1];
+    case 2: return g_syslogs_elf_path;
+    case 3: return g_browser_elf_path;
+    case 4: return g_musl_elf_path;
+    default: break;
+    }
+    if (idx >= DI_BASE_COUNT && idx < DI_BASE_COUNT + g_dx_cnt) return g_dx[idx - DI_BASE_COUNT].elf;
+    return "";
+}
+static int di_find_elf(const char *elf) {
+    for (int i = 0; i < g_di_n; i++) if (dx_cmp_ci(di_key(i), elf) == 0) return i;
+    return -1;
+}
+static void di_copyn(char *d, size_t dn, const char *s, int n) {
+    size_t k = 0;
+    while (n-- > 0 && k + 1 < dn) d[k++] = *s++;
+    d[k] = 0;
+}
+static int di_cfg_read(const char *a, const char *b, char *buf, int cap) {
+    int fd = vfs_open(a, O_RDONLY);
+    if (fd < 0) fd = vfs_open(b, O_RDONLY);
+    if (fd < 0) return 0;
+    int n = 0;
+    for (;;) {
+        int64_t got = vfs_read(fd, buf + n, (uint64_t)(cap - 1 - n));
+        if (got <= 0) break;
+        n += (int)got;
+        if (n >= cap - 1) break;
+    }
+    vfs_close(fd);
+    buf[n] = 0;
+    return n;
+}
+static void di_cfg_write(const char *a, const char *b, const char *buf, int n) {
+    int fd = vfs_open(a, O_WRONLY | O_CREAT | O_TRUNC);
+    if (fd < 0) fd = vfs_open(b, O_WRONLY | O_CREAT | O_TRUNC);
+    if (fd < 0) return;
+    if (n > 0) (void)vfs_write(fd, buf, (uint64_t)n);
+    vfs_close(fd);
+}
+/* /etc/timezone.cfg: "3", "+3", "-5", "+5:30" -> minutes.  Missing file = 0 (plain RTC time). */
+static void ui_tz_load(void) {
+    char b[32];
+    int n = di_cfg_read("/etc/timezone.cfg", "/timezone.cfg", b, (int)sizeof(b));
+    int i = 0, sign = 1, h = 0, m = 0;
+    while (i < n && (b[i] == ' ' || b[i] == '\t')) i++;
+    if (i < n && (b[i] == '+' || b[i] == '-')) { if (b[i] == '-') sign = -1; i++; }
+    while (i < n && b[i] >= '0' && b[i] <= '9') { h = h * 10 + (b[i] - '0'); i++; }
+    if (i < n && b[i] == ':') { i++; while (i < n && b[i] >= '0' && b[i] <= '9') { m = m * 10 + (b[i] - '0'); i++; } }
+    if (h > 14) h = 14;
+    if (m > 59) m = 0;
+    g_tz_min = sign * (h * 60 + m);
+}
+static void di_lists_load(void) {
+    g_usc_cnt = 0; g_hid_cnt = 0;
+    int n = di_cfg_read(SC_CFG_PATH, "/shortcuts.cfg", g_lists_buf, (int)sizeof(g_lists_buf));
+    for (int i = 0; i < n && g_usc_cnt < DI_EXTRA_MAX; ) {
+        int s0 = i; while (i < n && g_lists_buf[i] != '\n') i++;
+        int e = i; if (i < n) i++;
+        while (e > s0 && g_lists_buf[e - 1] == '\r') e--;
+        int t = s0; while (t < e && g_lists_buf[t] != '\t') t++;
+        int pl = t - s0;
+        if (pl <= 0 || pl >= DI_KEY_MAX) continue;
+        di_copyn(g_usc[g_usc_cnt].elf, sizeof(g_usc[0].elf), g_lists_buf + s0, pl);
+        if (t < e) di_copyn(g_usc[g_usc_cnt].title, sizeof(g_usc[0].title), g_lists_buf + t + 1, e - t - 1);
+        else       g_usc[g_usc_cnt].title[0] = 0;
+        g_usc_cnt++;
+    }
+    n = di_cfg_read(HID_CFG_PATH, "/desktop_hidden.cfg", g_lists_buf, (int)sizeof(g_lists_buf));
+    for (int i = 0; i < n && g_hid_cnt < DI_MAX; ) {
+        int s0 = i; while (i < n && g_lists_buf[i] != '\n') i++;
+        int e = i; if (i < n) i++;
+        while (e > s0 && g_lists_buf[e - 1] == '\r') e--;
+        if (e - s0 <= 0 || e - s0 >= DI_KEY_MAX) continue;
+        di_copyn(g_hid_keys[g_hid_cnt++], DI_KEY_MAX, g_lists_buf + s0, e - s0);
+    }
+}
+static int di_put(char *b, int n, int cap, const char *s) {
+    while (*s && n < cap - 1) b[n++] = *s++;
+    return n;
+}
+static void di_lists_save_now(void) {
+    int cap = (int)sizeof(g_lists_buf), n = 0;
+    for (int i = 0; i < g_usc_cnt; i++) {
+        n = di_put(g_lists_buf, n, cap, g_usc[i].elf);
+        n = di_put(g_lists_buf, n, cap, "\t");
+        n = di_put(g_lists_buf, n, cap, g_usc[i].title);
+        n = di_put(g_lists_buf, n, cap, "\n");
+    }
+    di_cfg_write(SC_CFG_PATH, "/shortcuts.cfg", g_lists_buf, n);
+    n = 0;
+    for (int i = 0; i < g_di_n; i++) {
+        if (!g_di_hidden[i]) continue;
+        n = di_put(g_lists_buf, n, cap, di_key(i));
+        n = di_put(g_lists_buf, n, cap, "\n");
+    }
+    di_cfg_write(HID_CFG_PATH, "/desktop_hidden.cfg", g_lists_buf, n);
+}
+
+#define DX_SCAN_MAX 24
+#define DX_NAME_MAX 64
+static char    g_dx_names[DX_SCAN_MAX][DX_NAME_MAX];
+static fxapp_t g_dx_manifest;
+static void di_scan_extra_apps(void) {
+    static const char *const builtin[] = { "MyComputer.fxapp", "Calculator.fxapp", "SysLogs.fxapp", "Browser.fxapp" };
+    for (int i = 0; g_dx_static[i].title; i++) dx_add(g_dx_static[i].title, g_dx_static[i].icon, g_dx_static[i].elf);
+
+    int fd = vfs_open("/APPS", O_DIRECTORY);
+    if (fd < 0) fd = vfs_open("APPS", O_DIRECTORY);
+    if (fd >= 0) {
+        int nn = 0;
+        for (uint32_t idx = 0; nn < DX_SCAN_MAX; idx++) {
+            vfs_dirent_t de;
+            if (vfs_readdir(fd, idx, &de) != VFS_OK) break;
+            if (de.type == VFS_TYPE_DIR || !dx_has_ext(de.name) || strlen(de.name) >= DX_NAME_MAX) continue;
+            bool skip = false;
+            for (unsigned b = 0; b < sizeof(builtin) / sizeof(builtin[0]); b++)
+                if (dx_cmp_ci(de.name, builtin[b]) == 0) skip = true;
+            if (!skip) strlcpy(g_dx_names[nn++], de.name, DX_NAME_MAX);
+        }
+        vfs_close(fd);
+        for (int i = 1; i < nn; i++) {                              /* stable order -> stable icon slots */
+            char tmp[DX_NAME_MAX]; strlcpy(tmp, g_dx_names[i], DX_NAME_MAX);
+            int j = i - 1;
+            while (j >= 0 && dx_cmp_ci(g_dx_names[j], tmp) > 0) { strlcpy(g_dx_names[j + 1], g_dx_names[j], DX_NAME_MAX); j--; }
+            strlcpy(g_dx_names[j + 1], tmp, DX_NAME_MAX);
+        }
+        for (int i = 0; i < nn; i++) {
+            char path[96] = "/APPS/";
+            strncat(path, g_dx_names[i], sizeof(path) - 8);
+            if (fxapp_load(path, &g_dx_manifest) != 0) continue;
+            char title[FXAPP_NAME_MAX];
+            if (g_dx_manifest.header.name[0]) strlcpy(title, g_dx_manifest.header.name, sizeof(title));
+            else { strlcpy(title, g_dx_names[i], sizeof(title)); title[strlen(title) - 6] = 0; }
+            if (dx_add(title, g_dx_manifest.header.icon, g_dx_manifest.header.elf_path)) {
+                dbg_puts("[DI] extra app: "); dbg_puts(title); dbg_puts("\n");
+            }
+        }
+    }
+    di_lists_load();
+    for (int i = 0; i < g_usc_cnt; i++) dx_add(g_usc[i].title, "", g_usc[i].elf);
+    g_di_n = DI_BASE_COUNT + g_dx_cnt;
+    for (int i = 0; i < g_hid_cnt; i++) { int k = di_find_elf(g_hid_keys[i]); if (k >= 0) g_di_hidden[k] = true; }
+    DBG_VAL("DI", "desktop icons", (uint64_t)g_di_n);
+}
+
+static int      g_di_col[DI_COUNT], g_di_row[DI_COUNT];
+static bool     g_di_loaded = false;
+static int      g_di_ref_cols = 0;             /* grid width (columns) the saved/current cells were laid out for */
+static int      g_di_press = -1;               /* icon the button went down on */
+static int32_t  g_di_press_x, g_di_press_y;
+static int      g_di_drag = -1;                /* icon being dragged */
+static bool     g_di_drag_on = false;
+static int32_t  g_di_ox, g_di_oy, g_di_grab_x, g_di_grab_y;
+static fb_color_t *g_wp_cache = NULL;          /* clean wallpaper (no icons), to repaint behind a moving icon */
+static uint32_t g_wp_cache_w = 0, g_wp_cache_h = 0;
+
+static int di_cols(void) { int c = ((int)g_fb.width - 2 * DI_MARGIN) / DI_CELL_W; return c < 1 ? 1 : c; }
+static int di_rows(void) {
+    int32_t desk = (int32_t)g_fb.height - (int32_t)TASKBAR_H;
+    int r = (desk - DI_MARGIN) / DI_CELL_H;
+    return r < 1 ? 1 : r;
+}
+static void di_cell_origin(int col, int row, int32_t *x, int32_t *y) {
+    *x = DI_MARGIN + col * DI_CELL_W + (DI_CELL_W - (int)FXAPP_ICON_W) / 2;
+    *y = DI_MARGIN + row * DI_CELL_H + 8;
+}
+static void di_pos(int idx, int32_t *x, int32_t *y) {
+    if (!g_di_loaded) { *x = (int32_t)g_fb.width - FXAPP_ICON_MARGIN - (int32_t)FXAPP_ICON_W; *y = FXAPP_ICON_MARGIN; return; }
+    if (idx == g_di_drag && g_di_drag_on) { *x = g_di_ox; *y = g_di_oy; return; }
+    di_cell_origin(g_di_col[idx], g_di_row[idx], x, y);
+}
+static bool di_cell_taken(int col, int row, int self) {
+    for (int i = 0; i < g_di_n; i++) if (i != self && !g_di_hidden[i] && g_di_col[i] == col && g_di_row[i] == row) return true;
+    return false;
+}
+/* closest free cell to (col,row), searching in growing squares */
+static void di_nearest_free(int *col, int *row, int self) {
+    int cols = di_cols(), rows = di_rows();
+    int bc = *col, br = *row;
+    if (bc < 0) bc = 0;
+    if (bc >= cols) bc = cols - 1;
+    if (br < 0) br = 0;
+    if (br >= rows) br = rows - 1;
+    if (!di_cell_taken(bc, br, self)) { *col = bc; *row = br; return; }
+    for (int d = 1; d < cols + rows + 2; d++) {
+        int bestc = -1, bestr = -1, bestd = 1 << 30;
+        for (int dc = -d; dc <= d; dc++)
+            for (int dr = -d; dr <= d; dr++) {
+                if ((dc < 0 ? -dc : dc) != d && (dr < 0 ? -dr : dr) != d) continue;
+                int c = bc + dc, r = br + dr;
+                if (c < 0 || r < 0 || c >= cols || r >= rows || di_cell_taken(c, r, self)) continue;
+                int dist = dc * dc + dr * dr;
+                if (dist < bestd) { bestd = dist; bestc = c; bestr = r; }
+            }
+        if (bestc >= 0) { *col = bestc; *row = bestr; return; }
+    }
+}
+static void di_default_layout(void) {
+    int cols = di_cols(), rows = di_rows(), c = cols - 1, r = 0;
+    for (int i = 0; i < g_di_n; i++) {
+        g_di_col[i] = c; g_di_row[i] = r++;
+        if (r >= rows) { r = 0; if (c > 0) c--; }
+    }
+}
+/* The grid is anchored at the left edge, so after a resolution change icons that sat at the right
+   edge would stay where the old (narrower/wider) screen ended.  Keep the right half of the icons
+   at the same distance from the RIGHT edge, the left half at the same distance from the left. */
+static void di_reflow(void) {
+    int cols = di_cols();
+    if (g_di_ref_cols > 0 && g_di_ref_cols != cols) {
+        int d = cols - g_di_ref_cols, half = (g_di_ref_cols + 1) / 2;
+        for (int i = 0; i < g_di_n; i++)
+            if (g_di_col[i] >= half) g_di_col[i] += d;
+    }
+    g_di_ref_cols = cols;
+}
+static void di_normalize(void) {
+    int cols = di_cols(), rows = di_rows();
+    for (int i = 0; i < g_di_n; i++) {
+        if (g_di_col[i] < 0) g_di_col[i] = 0;
+        if (g_di_col[i] >= cols) g_di_col[i] = cols - 1;
+        if (g_di_row[i] < 0) g_di_row[i] = 0;
+        if (g_di_row[i] >= rows) g_di_row[i] = rows - 1;
+        int c = g_di_col[i], r = g_di_row[i];
+        if (!g_di_hidden[i])
+            for (int j = 0; j < i; j++) if (!g_di_hidden[j] && g_di_col[j] == c && g_di_row[j] == r) { di_nearest_free(&c, &r, i); break; }
+        g_di_col[i] = c; g_di_row[i] = r;
+    }
+}
+static void di_save_now(void) {
+    char b[384]; int n = 0;
+    for (int i = 0; i < g_di_n; i++) {
+        int v[2] = { g_di_col[i], g_di_row[i] };
+        for (int k = 0; k < 2; k++) {
+            char t[12]; int tn = 0; unsigned x = (unsigned)(v[k] < 0 ? 0 : v[k]);
+            if (!x) t[tn++] = '0';
+            while (x) { t[tn++] = (char)('0' + x % 10u); x /= 10u; }
+            while (tn) b[n++] = t[--tn];
+            b[n++] = ' ';
+        }
+    }
+    {   /* trailer: number of grid columns these cells were laid out for */
+        char t[12]; int tn = 0; unsigned x = (unsigned)(g_di_ref_cols < 0 ? 0 : g_di_ref_cols);
+        if (!x) t[tn++] = '0';
+        while (x) { t[tn++] = (char)('0' + x % 10u); x /= 10u; }
+        while (tn) b[n++] = t[--tn];
+        b[n++] = '\n';
+    }
+    int fd = vfs_open(DI_CFG_PATH, O_WRONLY | O_CREAT | O_TRUNC);
+    if (fd < 0) fd = vfs_open("/desktop.cfg", O_WRONLY | O_CREAT | O_TRUNC);
+    if (fd < 0) return;
+    (void)vfs_write(fd, b, (uint64_t)n);
+    vfs_close(fd);
+}
+static bool di_load(void) {
+    int fd = vfs_open(DI_CFG_PATH, O_RDONLY);
+    if (fd < 0) fd = vfs_open("/desktop.cfg", O_RDONLY);
+    if (fd < 0) return false;
+    char b[448];
+    int64_t got = vfs_read(fd, b, sizeof(b) - 1);
+    vfs_close(fd);
+    if (got <= 0) return false;
+    b[got] = 0;
+    int vals[DI_COUNT * 2], k = 0;
+    for (int64_t i = 0; i < got && k < DI_COUNT * 2; ) {
+        while (i < got && (b[i] == ' ' || b[i] == '\n' || b[i] == '\r')) i++;
+        if (i >= got || b[i] < '0' || b[i] > '9') break;
+        int x = 0;
+        while (i < got && b[i] >= '0' && b[i] <= '9') { x = x * 10 + (b[i] - '0'); i++; }
+        vals[k++] = x;
+    }
+    if (k < DI_BASE_COUNT * 2) return false;
+    for (int i = 0; i < g_di_n && 2 * i + 1 < k; i++) { g_di_col[i] = vals[2 * i]; g_di_row[i] = vals[2 * i + 1]; }
+    if (k == 2 * g_di_n + 1 && vals[k - 1] > 0) g_di_ref_cols = vals[k - 1];   /* old files: no trailer -> no reflow */
+    return true;
+}
+
+/* clean-wallpaper cache */
+static void wp_cache_capture(uint32_t desk_h) {
+    if (g_wp_cache) { kfree(g_wp_cache); g_wp_cache = NULL; }
+    g_wp_cache_w = g_fb.width; g_wp_cache_h = desk_h;
+    g_wp_cache = (fb_color_t *)kmalloc((uint64_t)g_wp_cache_w * g_wp_cache_h * sizeof(fb_color_t));
+    if (!g_wp_cache) return;
+    for (uint32_t y = 0; y < g_wp_cache_h; y++)
+        for (uint32_t x = 0; x < g_wp_cache_w; x++)
+            g_wp_cache[(size_t)y * g_wp_cache_w + x] = fb_get_pixel((int32_t)x, (int32_t)y);
+}
+static void wp_restore(int32_t x, int32_t y, int32_t w, int32_t h) {
+    int32_t x1 = x + w, y1 = y + h;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x1 > (int32_t)g_wp_cache_w) x1 = (int32_t)g_wp_cache_w;
+    if (y1 > (int32_t)g_wp_cache_h) y1 = (int32_t)g_wp_cache_h;
+    for (int32_t yy = y; yy < y1; yy++)
+        for (int32_t xx = x; xx < x1; xx++)
+            fb_put_pixel(xx, yy, g_wp_cache ? g_wp_cache[(size_t)yy * g_wp_cache_w + (size_t)xx] : WALLPAPER_COLOR);
+}
+
+/* the area an icon occupies: halo + label */
+static void di_full_rect(int32_t ix, int32_t iy, int32_t *x, int32_t *y, int32_t *w, int32_t *h) {
+    *x = ix + (int32_t)FXAPP_ICON_W / 2 - DI_CELL_W / 2;
+    *y = iy - (int32_t)FXAPP_ICON_HALO_PAD;
+    *w = DI_CELL_W;
+    *h = (int32_t)FXAPP_ICON_H + 2 * (int32_t)FXAPP_ICON_HALO_PAD + 4 + 20;
+}
+static bool di_rect_hits_window(int32_t x, int32_t y, int32_t w, int32_t h) {
+    for (int i = 0; i < (int)UI_MAX_WINDOWS; i++) {
+        const ui_window_t *win = &g_windows[i];
+        if (!win->used || !win->open || win->minimized) continue;
+        if (x < win->x + (int32_t)win->w && x + w > win->x && y < win->y + (int32_t)win->h && y + h > win->y) return true;
+    }
+    return false;
+}
+static bool di_overlap(int32_t ax, int32_t ay, int32_t aw, int32_t ah, int32_t bx, int32_t by, int32_t bw, int32_t bh) {
+    return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+}
+static void di_redraw_others_in(int32_t x, int32_t y, int32_t w, int32_t h, int skip) {
+    for (int i = 0; i < g_di_n; i++) {
+        if (i == skip || g_di_hidden[i]) continue;
+        int32_t ix, iy, fx, fy, fw, fh;
+        di_pos(i, &ix, &iy);
+        di_full_rect(ix, iy, &fx, &fy, &fw, &fh);
+        if (di_overlap(x, y, w, h, fx, fy, fw, fh)) g_di_def[i].draw(*g_di_def[i].hover);
+    }
+}
+
+/* ---- ghost sweep, part 2 (needs the wallpaper cache and the icon helpers above) ---- */
+/* class of the run that starts at pixel x of row sy: 0 = the swept window itself (the app owns it),
+   1 = under another window, 2 = free desktop.  Returns the end of the run. */
+static int32_t ghost_run(int32_t x, int32_t sy, int self, int *cls) {
+    int32_t end = 0x7FFFFFFF; bool in_self = false, in_other = false;
+    for (int i = 0; i < (int)UI_MAX_WINDOWS; i++) {
+        const ui_window_t *w = &g_windows[i];
+        if (!w->used || !w->open || w->minimized) continue;
+        if (sy < w->y || sy >= w->y + (int32_t)w->h) continue;
+        int32_t l = w->x, r = w->x + (int32_t)w->w;
+        if (x >= l && x < r) { if (i == self) in_self = true; else in_other = true; if (r < end) end = r; }
+        else if (l > x && l < end) end = l;
+    }
+    *cls = in_self ? 0 : in_other ? 1 : 2;
+    return end;
+}
+
+/* Puts the desktop back under a rectangle an interrupted app may have scribbled on.  Free desktop comes from
+   the CLEAN wallpaper cache (the remembered background can itself contain pixels of the app: it was copied from
+   the live surface), places under another window come from the remembered background. */
+static void ui_ghost_sweep(const ui_ghost_t *g) {
+    if (g_fb.mode != FB_MODE_LINEAR) return;
+    uint8_t *buf = draw_buf();
+    uint64_t bpp = g_fb.bytes_pp, row_bytes = (uint64_t)g->w * bpp;
+    int32_t sw = (int32_t)g_fb.width, sh = (int32_t)g_fb.height;
+    int32_t wp_w = g_wp_cache ? (int32_t)g_wp_cache_w : 0, wp_h = g_wp_cache ? (int32_t)g_wp_cache_h : 0;
+    int32_t x0 = g->x < 0 ? 0 : g->x, x1 = g->x + (int32_t)g->w; if (x1 > sw) x1 = sw;
+    for (uint32_t row = 0; row < g->h; row++) {
+        int32_t sy = g->y + (int32_t)row;
+        if (sy < 0 || sy >= sh) continue;
+        int32_t x = x0;
+        while (x < x1) {
+            int cls; int32_t end = ghost_run(x, sy, g->win, &cls); if (end > x1) end = x1;
+            if (cls == 2 && sy < wp_h && x < wp_w) {
+                int32_t e2 = end < wp_w ? end : wp_w;
+                for (int32_t xx = x; xx < e2; xx++) fb_put_pixel(xx, sy, g_wp_cache[(size_t)sy * g_wp_cache_w + (size_t)xx]);
+                if (end > e2 && g->bg) memcpy(buf + (uint64_t)sy * g_fb.pitch + (uint64_t)e2 * bpp,
+                                     g->bg + (uint64_t)row * row_bytes + (uint64_t)(e2 - g->x) * bpp, (uint64_t)(end - e2) * bpp);
+            } else if (cls != 0 && g->bg) {
+                memcpy(buf + (uint64_t)sy * g_fb.pitch + (uint64_t)x * bpp,
+                       g->bg + (uint64_t)row * row_bytes + (uint64_t)(x - g->x) * bpp, (uint64_t)(end - x) * bpp);
+            }
+            x = end;
+        }
+    }
+    for (int i = 0; i < g_di_n; i++) {                                   /* desktop icons that were underneath */
+        if (g_di_hidden[i]) continue;
+        int32_t ix, iy, fx, fy, fw, fh;
+        di_pos(i, &ix, &iy);
+        di_full_rect(ix, iy, &fx, &fy, &fw, &fh);
+        if (di_overlap(g->x, g->y, (int32_t)g->w, (int32_t)g->h, fx, fy, fw, fh) && !di_rect_hits_window(fx, fy, fw, fh))
+            g_di_def[i].draw(*g_di_def[i].hover);
+    }
+    fb_flip_rect(g->x, g->y, g->w, g->h);
+}
+
+static void ui_ghost_tick(void) {
+    for (int i = 0; i < UI_GHOSTS; i++) {
+        ui_ghost_t *g = &g_ghosts[i];
+        if (!g->used) continue;
+        g->age++;
+        /* the app may still be finishing a frame it started before the change: sweep again and again, with growing gaps */
+        if (g->age == 3 || g->age == 6 || g->age == 12 || g->age == 25 || g->age == 50 || g->age == 90) ui_ghost_sweep(g);
+        if (g->age >= 90) { if (g->bg) kfree(g->bg); g->bg = NULL; g->used = false; }
+    }
+}
+
+/* called from the 100 Hz scheduler tick (boot CPU, big kernel lock held) */
+void ui_ghost_poll(void) { ui_ghost_tick(); }
+
+static void di_spawn_now(const char *tag, const char *path, const char *title, int32_t *tidp) {
+    if (*tidp >= 0 && sched_task_alive((uint32_t)*tidp)) { DBG_MSG("FXA", "icon: already running, repeated spawn skipped"); return; }
+    if (g_launch_busy) { DBG_MSG("FXA", "icon: launch ignored, another launch is in progress"); return; }
+    g_launch_busy = 1;
+    dbg_puts("[FXA] click on icon '"); dbg_puts(tag); dbg_puts("' -> spawn\n");
+    uint64_t fl = fm_io_cli();
+    int tid = elf64_spawn(path, title, 0);
+    fm_io_sti(fl);
+    g_launch_busy = 0;
+    *tidp = tid;
+    fexox_os_dbg_spawn_rc = tid;
+    DBG_RC("FXA", "icon: elf64_spawn rc", tid);
+}
+static void di_launch(int idx, int32_t panel_y) {
+    switch (idx) {
+    case 0: tb_launch_pinned(0, panel_y); break;                      /* My Computer (user-mode /APPS/mypc.elf) */
+    case 1: tb_launch_pinned(1, panel_y); break;                      /* Calculator */
+    case 2: di_spawn("syslogs", g_syslogs_elf_path, g_syslogs_title, &g_syslogs_running_tid); break;
+    case 3: di_spawn("browser", g_browser_elf_path, g_browser_title, &g_browser_running_tid); break;
+    case 4: di_spawn("musltest", g_musl_elf_path, g_musl_title, &g_musl_running_tid); break;
+    default:
+        if (idx >= DI_BASE_COUNT && idx < g_di_n) {
+            di_extra_t *x = &g_dx[idx - DI_BASE_COUNT];
+            di_spawn(x->title, x->elf, x->title, &x->tid);
+        }
+        break;
+    }
+}
+
+
+/* repaint the area an icon used to / will occupy (never paints over a window: full redraw then) */
+static void di_repaint_area(int32_t fx, int32_t fy, int32_t fw, int32_t fh, int skip) {
+    if (di_rect_hits_window(fx, fy, fw, fh)) { ui_draw_desktop(); return; }
+    wp_restore(fx, fy, fw, fh);
+    di_redraw_others_in(fx, fy, fw, fh, skip);
+    if (fx < 0) { fw += fx; fx = 0; }
+    if (fy < 0) { fh += fy; fy = 0; }
+    if (fw > 0 && fh > 0) fb_flip_rect(fx, fy, (uint32_t)fw, (uint32_t)fh);
+}
+/* "Delete icon": the icon leaves the desktop, the program stays where it is */
+static void di_hide(int idx) {
+    if (idx < 0 || idx >= g_di_n || g_di_hidden[idx]) return;
+    int32_t ix, iy, fx, fy, fw, fh;
+    di_pos(idx, &ix, &iy);
+    di_full_rect(ix, iy, &fx, &fy, &fw, &fh);
+    g_di_hidden[idx] = true;
+    *g_di_def[idx].hover = false;
+    if (g_di_press == idx) g_di_press = -1;
+    di_repaint_area(fx, fy, fw, fh, idx);
+    ui_job_post_lists();
+}
+/* new shortcut / restored icon: top-right corner, nearest free cell */
+static void di_show(int idx) {
+    g_di_hidden[idx] = false;
+    int c = di_cols() - 1, r = 0;
+    di_nearest_free(&c, &r, idx);
+    g_di_col[idx] = c; g_di_row[idx] = r;
+    int32_t ix, iy, fx, fy, fw, fh;
+    di_cell_origin(c, r, &ix, &iy);
+    di_full_rect(ix, iy, &fx, &fy, &fw, &fh);
+    if (di_rect_hits_window(fx, fy, fw, fh)) {
+        ui_draw_desktop();
+    } else {
+        wp_restore(fx, fy, fw, fh);
+        di_redraw_others_in(fx, fy, fw, fh, idx);
+        g_di_def[idx].capture();
+        g_di_def[idx].draw(false);
+        if (fx < 0) { fw += fx; fx = 0; }
+        if (fy < 0) { fh += fy; fy = 0; }
+        if (fw > 0 && fh > 0) fb_flip_rect(fx, fy, (uint32_t)fw, (uint32_t)fh);
+    }
+    di_save();
+    ui_job_post_lists();
+}
+
+/* Shortcut requests come from a system call (process context); the icon list is owned by the UI
+   code that runs in the timer interrupt, so the request is queued and executed there. */
+typedef struct { char elf[DI_KEY_MAX]; char title[DI_TITLE_MAX]; } di_req_t;
+static di_req_t g_dreq[4];
+static volatile uint32_t g_dreq_head = 0, g_dreq_tail = 0;
+
+/* 0 = queued, 1 = already on the desktop, <0 = -errno */
+int ui_desktop_add_shortcut(const char *elf, const char *title) {
+    if (!elf || !elf[0]) return -22;                                   /* EINVAL */
+    size_t l = strlen(elf);
+    if (l >= DI_KEY_MAX || l >= sizeof(g_dx[0].elf)) return -36;       /* ENAMETOOLONG */
+    if (!g_di_loaded) return -16;                                      /* EBUSY: desktop not up yet */
+    int idx = di_find_elf(elf);
+    if (idx >= 0 && !g_di_hidden[idx]) return 1;
+    if (idx < 0 && g_dx_cnt >= DI_EXTRA_MAX) return -28;               /* ENOSPC */
+    di_req_t r;
+    di_copyn(r.elf, sizeof(r.elf), elf, (int)l);
+    if (title && title[0]) {
+        di_copyn(r.title, sizeof(r.title), title, (int)strlen(title));
+    } else {                                                           /* name without folder and ".elf" */
+        const char *b = elf;
+        for (const char *q = elf; *q; q++) if (*q == '/') b = q + 1;
+        int bl = (int)strlen(b);
+        if (bl > 4 && dx_cmp_ci(b + bl - 4, ".elf") == 0) bl -= 4;
+        di_copyn(r.title, sizeof(r.title), b, bl);
+    }
+    uint64_t fl = fm_io_cli();
+    if (g_dreq_head - g_dreq_tail >= 4) { fm_io_sti(fl); return -11; }  /* EAGAIN */
+    g_dreq[g_dreq_head % 4] = r;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    g_dreq_head++;
+    fm_io_sti(fl);
+    return 0;
+}
+static void di_requests_poll(void) {
+    while (g_dreq_tail != g_dreq_head) {
+        di_req_t r = g_dreq[g_dreq_tail % 4];
+        g_dreq_tail++;
+        int idx = di_find_elf(r.elf);
+        if (idx >= 0) { if (g_di_hidden[idx]) di_show(idx); continue; }
+        if (!dx_add(r.title, "", r.elf)) continue;
+        if (g_usc_cnt < DI_EXTRA_MAX) {
+            di_copyn(g_usc[g_usc_cnt].elf, sizeof(g_usc[0].elf), r.elf, (int)strlen(r.elf));
+            di_copyn(g_usc[g_usc_cnt].title, sizeof(g_usc[0].title), r.title, (int)strlen(r.title));
+            g_usc_cnt++;
+        }
+        g_di_n = DI_BASE_COUNT + g_dx_cnt;
+        di_show(g_di_n - 1);
+    }
+}
+
+static void di_drag_move(int32_t px, int32_t py, int32_t panel_y) {
+    int32_t nx = px - g_di_grab_x, ny = py - g_di_grab_y;
+    int32_t maxx = (int32_t)g_fb.width - (int32_t)FXAPP_ICON_W - 4;
+    int32_t maxy = panel_y - (int32_t)FXAPP_ICON_H - 28;
+    if (nx < 4) nx = 4;
+    if (nx > maxx) nx = maxx;
+    if (ny < (int32_t)FXAPP_ICON_HALO_PAD + 2) ny = (int32_t)FXAPP_ICON_HALO_PAD + 2;
+    if (ny > maxy) ny = maxy;
+    if (nx == g_di_ox && ny == g_di_oy) return;
+    int32_t nfx, nfy, nfw, nfh, ofx, ofy, ofw, ofh;
+    di_full_rect(nx, ny, &nfx, &nfy, &nfw, &nfh);
+    if (di_rect_hits_window(nfx, nfy, nfw, nfh)) return;                 /* never paint over a window */
+    di_full_rect(g_di_ox, g_di_oy, &ofx, &ofy, &ofw, &ofh);
+    wp_restore(ofx, ofy, ofw, ofh);
+    di_redraw_others_in(ofx, ofy, ofw, ofh, g_di_drag);
+    g_di_ox = nx; g_di_oy = ny;
+    g_di_def[g_di_drag].capture();
+    g_di_def[g_di_drag].draw(false);
+    int32_t ux = ofx < nfx ? ofx : nfx, uy = ofy < nfy ? ofy : nfy;
+    int32_t ux1 = (ofx + ofw) > (nfx + nfw) ? ofx + ofw : nfx + nfw;
+    int32_t uy1 = (ofy + ofh) > (nfy + nfh) ? ofy + ofh : nfy + nfh;
+    if (ux < 0) ux = 0;
+    if (uy < 0) uy = 0;
+    fb_flip_rect(ux, uy, (uint32_t)(ux1 - ux), (uint32_t)(uy1 - uy));
+}
+
+static void di_drop(void) {
+    int idx = g_di_drag;
+    int32_t ofx, ofy, ofw, ofh;
+    di_full_rect(g_di_ox, g_di_oy, &ofx, &ofy, &ofw, &ofh);
+    int col = (g_di_ox - DI_MARGIN - (DI_CELL_W - (int)FXAPP_ICON_W) / 2 + DI_CELL_W / 2);
+    int row = (g_di_oy - DI_MARGIN - 8 + DI_CELL_H / 2);
+    col = col < 0 ? 0 : col / DI_CELL_W;
+    row = row < 0 ? 0 : row / DI_CELL_H;
+    di_nearest_free(&col, &row, idx);
+    wp_restore(ofx, ofy, ofw, ofh);
+    di_redraw_others_in(ofx, ofy, ofw, ofh, idx);
+    g_di_drag = -1; g_di_drag_on = false;
+    g_di_col[idx] = col; g_di_row[idx] = row;
+    *g_di_def[idx].hover = false;
+    int32_t nx, ny, nfx, nfy, nfw, nfh;
+    di_cell_origin(col, row, &nx, &ny);
+    di_full_rect(nx, ny, &nfx, &nfy, &nfw, &nfh);
+    wp_restore(nfx, nfy, nfw, nfh);
+    di_redraw_others_in(nfx, nfy, nfw, nfh, idx);
+    g_di_def[idx].capture();
+    g_di_def[idx].draw(false);
+    int32_t ux = ofx < nfx ? ofx : nfx, uy = ofy < nfy ? ofy : nfy;
+    int32_t ux1 = (ofx + ofw) > (nfx + nfw) ? ofx + ofw : nfx + nfw;
+    int32_t uy1 = (ofy + ofh) > (nfy + nfh) ? ofy + ofh : nfy + nfh;
+    if (ux < 0) ux = 0;
+    if (uy < 0) uy = 0;
+    fb_flip_rect(ux, uy, (uint32_t)(ux1 - ux), (uint32_t)(uy1 - uy));
+    di_save();
+}
+
+/* hover, click-to-launch (on release) and drag-and-drop for the desktop icons */
+static void di_handle(int32_t x, int32_t y, bool left_now, bool left_click, bool over_window, int32_t panel_y) {
+    if (!g_di_loaded) return;
+    if (g_di_drag >= 0) {                                    /* ---- dragging ---- */
+        if (left_now) di_drag_move(x, y, panel_y); else di_drop();
+        return;
+    }
+    if (g_di_press >= 0) {                                   /* ---- pressed, not yet moved ---- */
+        if (left_now) {
+            int32_t dx = x - g_di_press_x, dy = y - g_di_press_y;
+            if (dx * dx + dy * dy >= DI_DRAG_PX * DI_DRAG_PX) {
+                int idx = g_di_press; g_di_press = -1;
+                int32_t ix, iy;
+                di_cell_origin(g_di_col[idx], g_di_row[idx], &ix, &iy);
+                g_di_drag = idx; g_di_drag_on = true;
+                g_di_ox = ix; g_di_oy = iy;
+                g_di_grab_x = g_di_press_x - ix; g_di_grab_y = g_di_press_y - iy;
+                *g_di_def[idx].hover = false;
+                di_drag_move(x, y, panel_y);
+            }
+            return;
+        }
+        int idx = g_di_press; g_di_press = -1;               /* released: a plain click */
+        int32_t ix, iy;
+        di_pos(idx, &ix, &iy);
+        if (point_in_rect(x, y, ix - FXAPP_ICON_HALO_PAD, iy - FXAPP_ICON_HALO_PAD,
+                          FXAPP_ICON_W + 2u * FXAPP_ICON_HALO_PAD, FXAPP_ICON_H + 2u * FXAPP_ICON_HALO_PAD))
+        {
+            DBG_VAL("DI", "release = plain click, launch icon", (uint64_t)idx);
+            DBG_VAL("DI", "  press x", (uint64_t)(int64_t)g_di_press_x);
+            DBG_VAL("DI", "  release x", (uint64_t)(int64_t)x);
+            di_launch(idx, panel_y);
+        }
+        return;
+    }
+    for (int i = 0; i < g_di_n; i++) {                     /* ---- hover / press ---- */
+        if (g_di_hidden[i]) continue;
+        int32_t ix, iy;
+        di_pos(i, &ix, &iy);
+        int32_t hx = ix - FXAPP_ICON_HALO_PAD, hy = iy - FXAPP_ICON_HALO_PAD;
+        uint32_t hw = FXAPP_ICON_W + 2u * FXAPP_ICON_HALO_PAD, hh = FXAPP_ICON_H + 2u * FXAPP_ICON_HALO_PAD;
+        bool now = !over_window && y < panel_y && point_in_rect(x, y, hx, hy, hw, hh);
+        if (now != *g_di_def[i].hover) {
+            *g_di_def[i].hover = now;
+            g_di_def[i].draw(now);
+            fb_flip_rect(hx, hy, hw, hh);
+        }
+        if (now && left_click) { g_di_press = i; g_di_press_x = x; g_di_press_y = y; }
+    }
+}
+
 void ui_desktop_handle_mouse(int32_t x, int32_t y, uint8_t buttons) {
     if (g_fb.mode != FB_MODE_LINEAR) return;
     if (!g_fb.width || !g_fb.height) return;
@@ -4466,6 +5547,7 @@ void ui_desktop_handle_mouse(int32_t x, int32_t y, uint8_t buttons) {
 
     fmdlg_poll_keyboard();
     ui_kbd_drain_unclaimed();
+    if (g_di_loaded && g_di_drag < 0) di_requests_poll();
 
     int32_t panel_y = (int32_t)((g_fb.height >= TASKBAR_H) ? g_fb.height - TASKBAR_H : 0);
 
@@ -4646,7 +5728,8 @@ void ui_desktop_handle_mouse(int32_t x, int32_t y, uint8_t buttons) {
             g_ctxmenu_open = false;
         }
 
-        if (!over_taskbar && !over_icon && !over_window && !g_menu_open) {
+        if (!over_taskbar && !over_window && !g_menu_open) {
+            g_ctxmenu_icon = over_icon ? ui_desktop_icon_at(x, y) : -1;
             int32_t mx = x, my = y;
             if (mx + (int32_t)CTXMENU_W > (int32_t)g_fb.width) mx = (int32_t)g_fb.width - (int32_t)CTXMENU_W;
             if (my + (int32_t)CTXMENU_H > panel_y) my = panel_y - (int32_t)CTXMENU_H;
@@ -4677,7 +5760,8 @@ void ui_desktop_handle_mouse(int32_t x, int32_t y, uint8_t buttons) {
         if (left_click && now_hover) {
             ctxmenu_restore_bg(g_ctxmenu_x, g_ctxmenu_y);
             g_ctxmenu_open = false;
-            ui_open_theme_window();
+            if (g_ctxmenu_icon >= 0) { int ic = g_ctxmenu_icon; g_ctxmenu_icon = -1; di_hide(ic); }
+            else                     ui_open_settings();
         } else if (left_click && !now_hover &&
                    !point_in_rect(x, y, g_ctxmenu_x, g_ctxmenu_y, CTXMENU_W, CTXMENU_H)) {
              
@@ -4757,128 +5841,12 @@ void ui_desktop_handle_mouse(int32_t x, int32_t y, uint8_t buttons) {
         if (point_in_rect(x, y, w->x, w->y, w->w, w->h)) { cursor_over_window = true; break; }
     }
 
-    if (!cursor_over_window) {
-        int32_t icx, icy;
-        icon_rect(&icx, &icy);
-        int32_t  hx = icx - FXAPP_ICON_HALO_PAD, hy = icy - FXAPP_ICON_HALO_PAD;
-        uint32_t hw = FXAPP_ICON_W + 2u * FXAPP_ICON_HALO_PAD, hh = FXAPP_ICON_H + 2u * FXAPP_ICON_HALO_PAD;
-        bool now_hover = point_in_rect(x, y, hx, hy, hw, hh);
-        if (now_hover != g_fxapp_icon_hover) { g_fxapp_icon_hover = now_hover; fxapp_draw_icon(g_fxapp_icon_hover); fb_flip_rect(hx, hy, hw, hh); }
-        if (left_click && now_hover) tb_launch_pinned(0, panel_y);          /* My Computer = /APPS/mypc.elf */
-    } else if (g_fxapp_icon_hover) {
-        g_fxapp_icon_hover = false;
-    }
-    if (!cursor_over_window) {
-        int32_t icx, icy;
-        calc_icon_rect(&icx, &icy);
-        int32_t  hx = icx - FXAPP_ICON_HALO_PAD, hy = icy - FXAPP_ICON_HALO_PAD;
-        uint32_t hw = FXAPP_ICON_W + 2u * FXAPP_ICON_HALO_PAD, hh = FXAPP_ICON_H + 2u * FXAPP_ICON_HALO_PAD;
-        bool now_hover = point_in_rect(x, y, hx, hy, hw, hh);
-        if (now_hover != g_calc_icon_hover) { g_calc_icon_hover = now_hover; calc_draw_icon(g_calc_icon_hover); fb_flip_rect(hx, hy, hw, hh); }
-        if (left_click && now_hover) tb_launch_pinned(1, panel_y);
-    } else if (g_calc_icon_hover) {
-        g_calc_icon_hover = false;
-    }
+    di_handle(x, y, left_now, left_click, cursor_over_window, panel_y);
 
-     
-
-    if (!cursor_over_window) {
-        int32_t icx, icy;
-        syslogs_icon_rect(&icx, &icy);
-        int32_t  hx = icx - FXAPP_ICON_HALO_PAD;
-        int32_t  hy = icy - FXAPP_ICON_HALO_PAD;
-        uint32_t hw = FXAPP_ICON_W + 2u * FXAPP_ICON_HALO_PAD;
-        uint32_t hh = FXAPP_ICON_H + 2u * FXAPP_ICON_HALO_PAD;
-
-        bool now_hover = point_in_rect(x, y, hx, hy, hw, hh);
-        if (now_hover != g_syslogs_icon_hover) {
-            g_syslogs_icon_hover = now_hover;
-            syslogs_draw_icon(g_syslogs_icon_hover);
-        }
-
-        if (left_click && now_hover) {
-             
-
-            if (g_syslogs_running_tid >= 0 && sched_task_alive((uint32_t)g_syslogs_running_tid)) {
-                DBG_MSG("FXA", "syslogs: already running, repeated spawn skipped");
-            } else {
-                dbg_puts("[FXA] click on icon 'syslogs' -> spawn\n");
-                uint64_t spawn_flags = fm_io_cli();
-                int tid = elf64_spawn(g_syslogs_elf_path, g_syslogs_title, 0  );
-                fm_io_sti(spawn_flags);
-                g_syslogs_running_tid = tid;
-                fexox_os_dbg_spawn_rc = tid;
-                DBG_RC("FXA", "syslogs: elf64_spawn rc", tid);
-            }
-        }
-    } else if (g_syslogs_icon_hover) {
-        g_syslogs_icon_hover = false;
-    }
-
-     
-
-    if (!cursor_over_window) {
-        int32_t icx, icy;
-        browser_icon_rect(&icx, &icy);
-        int32_t  hx = icx - FXAPP_ICON_HALO_PAD;
-        int32_t  hy = icy - FXAPP_ICON_HALO_PAD;
-        uint32_t hw = FXAPP_ICON_W + 2u * FXAPP_ICON_HALO_PAD;
-        uint32_t hh = FXAPP_ICON_H + 2u * FXAPP_ICON_HALO_PAD;
-
-        bool now_hover = point_in_rect(x, y, hx, hy, hw, hh);
-        if (now_hover != g_browser_icon_hover) {
-            g_browser_icon_hover = now_hover;
-            browser_draw_icon(g_browser_icon_hover);
-        }
-
-        if (left_click && now_hover) {
-             
-
-            if (g_browser_running_tid >= 0 && sched_task_alive((uint32_t)g_browser_running_tid)) {
-                DBG_MSG("FXA", "browser: already running, repeated spawn skipped");
-            } else {
-                dbg_puts("[FXA] click on icon 'browser' -> spawn\n");
-                uint64_t spawn_flags = fm_io_cli();
-                int tid = elf64_spawn(g_browser_elf_path, g_browser_title, 0  );
-                fm_io_sti(spawn_flags);
-                g_browser_running_tid = tid;
-                fexox_os_dbg_spawn_rc = tid;
-                DBG_RC("FXA", "browser: elf64_spawn rc", tid);
-            }
-        }
-    } else if (g_browser_icon_hover) {
-        g_browser_icon_hover = false;
-    }
-
-    if (!cursor_over_window) {
-        int32_t icx, icy;
-        musl_icon_rect(&icx, &icy);
-        int32_t  hx = icx - FXAPP_ICON_HALO_PAD;
-        int32_t  hy = icy - FXAPP_ICON_HALO_PAD;
-        uint32_t hw = FXAPP_ICON_W + 2u * FXAPP_ICON_HALO_PAD;
-        uint32_t hh = FXAPP_ICON_H + 2u * FXAPP_ICON_HALO_PAD;
-
-        bool now_hover = point_in_rect(x, y, hx, hy, hw, hh);
-        if (now_hover != g_musl_icon_hover) {
-            g_musl_icon_hover = now_hover;
-            musl_draw_icon(g_musl_icon_hover);
-        }
-
-        if (left_click && now_hover) {
-            if (g_musl_running_tid >= 0 && sched_task_alive((uint32_t)g_musl_running_tid)) {
-                DBG_MSG("FXA", "musltest: already running, repeated spawn skipped");
-            } else {
-                dbg_puts("[FXA] click on icon 'musltest' -> spawn\n");
-                uint64_t spawn_flags = fm_io_cli();
-                int tid = elf64_spawn(g_musl_elf_path, g_musl_title, 0);
-                fm_io_sti(spawn_flags);
-                g_musl_running_tid = tid;
-                fexox_os_dbg_spawn_rc = tid;
-                DBG_RC("FXA", "musltest: elf64_spawn rc", tid);
-            }
-        }
-    } else if (g_musl_icon_hover) {
-        g_musl_icon_hover = false;
+    /* edge / corner resize (takes priority over titlebar drag and content clicks) */
+    if (ui_win_resize_handle(x, y, left_now, left_click, panel_y)) {
+        g_prev_buttons = buttons;
+        return;
     }
 
      
@@ -5072,6 +6040,7 @@ void ui_draw_desktop(void) {
         DBG_MSG("UI", "wallpaper fallback color");
     }
     tb_capture_strip((int32_t)panel_y);
+    wp_cache_capture(panel_y);
     tb_fill_bg(0, (int32_t)panel_y, w, TASKBAR_H);
     ui_draw_menu_button((int32_t)panel_y);
     ui_draw_taskbar_clock((int32_t)panel_y);
@@ -5084,21 +6053,10 @@ void ui_draw_desktop(void) {
      
 
     fxapp_ensure_assets_loaded();
-    fxapp_capture_icon_bg();
-    fxapp_draw_icon(g_fxapp_icon_hover);
-    calc_capture_icon_bg();
-    calc_draw_icon(g_calc_icon_hover);
-
-     
-    syslogs_capture_icon_bg();
-    syslogs_draw_icon(g_syslogs_icon_hover);
-
-     
-    browser_capture_icon_bg();
-    browser_draw_icon(g_browser_icon_hover);
-
-    musl_capture_icon_bg();
-    musl_draw_icon(g_musl_icon_hover);
+    if (!g_di_loaded) { ui_tz_load(); di_scan_extra_apps(); di_default_layout(); g_di_ref_cols = di_cols(); (void)di_load(); g_di_loaded = true; }
+    di_reflow();
+    di_normalize();
+    for (int i = 0; i < g_di_n; i++) { if (g_di_hidden[i]) continue; g_di_def[i].capture(); g_di_def[i].draw(*g_di_def[i].hover); }
 
      
 

@@ -11,6 +11,7 @@ extern "C" {
 #include "debug_out.h"
 #include "UsbDiag.h"
 #include "Scheduler.h"
+#include "SMP.h"
 #include "VFS.h"
 #include "ELF64.h"
 #include "Syscall.h"
@@ -782,6 +783,13 @@ void kernel_entry(BOOT_INFO *info) {
     fb_info_t  saved_fb        = info->fb;
 
      
+    /* BIOS boot (stage2) hands over a memory map whose first entry is "loader data 0..16 MB";
+       the SMP start-up uses this to know that 0x8000 (dead stage-2 memory) is free for the AP trampoline */
+    bool smp_bios_boot = false;
+    if (info->mem_map && info->mem_map_size >= 40) {
+        const uint8_t *d0 = (const uint8_t *)info->mem_map;
+        smp_bios_boot = (*(const uint32_t *)d0 == 2u) && (*(const uint64_t *)(d0 + 8) == 0u) && (*(const uint64_t *)(d0 + 24) == 0x1000u);
+    }
     DBG_MSG("KR", "12 mem_control_init...");
     int ret = mem_control_init(info->mem_map, info->mem_map_size, info->desc_size,
                                info->fb.phys_addr, info->fb.width, info->fb.height,
@@ -793,6 +801,7 @@ void kernel_entry(BOOT_INFO *info) {
     vga = VGA_VIRT;   
     kprint("[OK] memory\n");
     DBG_MSG("KR", "13 memory ok");
+    smp_reserve_trampoline(smp_bios_boot);          /* must happen before other code takes the low frames */
 
      
 
@@ -1155,8 +1164,6 @@ skip_fs:;
         DBG_PANIC("KR", "sched_init");
     }
     kout("[OK] scheduler\n");
-    if (storage_start_services() != 0) kout("[WARN] storage services not fully started\n");
-    { extern void ui_jobs_start(void); ui_jobs_start(); }      /* icon launches / desktop.cfg saves run here, not in the timer interrupt */
     DBG_MSG("KR", "19 sched ok");
     boot_mark("stage 6: sched ok");
 
@@ -1167,8 +1174,6 @@ skip_fs:;
 
 
 
-    DBG_MSG("KR", "net_init...");
-    if (net_init() != 0) kout("[WARN] net_init failed (no netd thread)\n");
 
 #if defined(FEXOX_OS_TEST_KTHREADS) && FEXOX_OS_TEST_KTHREADS
      
@@ -1187,6 +1192,37 @@ skip_fs:;
 #endif
 
      
+    /* SMP is ON by default.  Switch it off with a file /SMP.CFG whose first character is '0'.
+       Crash guard: a marker file exists while the application processors are being started.  If it is still
+       there at the next boot, that attempt hung: SMP stays off and /SMP.CFG is set to '0' (edit it to retry). */
+    {
+        char smp_flag = '1';
+        int smp_fd = vfs_open("/SMP.CFG", O_RDONLY);
+        if (smp_fd >= 0) { char c = 0; if (vfs_read(smp_fd, &c, 1) == 1) smp_flag = c; vfs_close(smp_fd); }
+        vfs_stat_t smp_st;
+        if (smp_flag != '0' && vfs_stat("/SMPTRY.TMP", &smp_st) == VFS_OK) {
+            kout("[WARN] smp: the previous start did not finish - SMP disabled (set /SMP.CFG to 1 to retry)\n");
+            int wfd = vfs_open("/SMP.CFG", O_WRONLY | O_CREAT | O_TRUNC);
+            if (wfd >= 0) { vfs_write(wfd, "0\n", 2); vfs_close(wfd); }
+            vfs_unlink("/SMPTRY.TMP");
+            smp_flag = '0';
+        }
+        if (smp_flag != '0') {
+            int mfd = vfs_open("/SMPTRY.TMP", O_WRONLY | O_CREAT | O_TRUNC);
+            if (mfd >= 0) { vfs_write(mfd, "1", 1); vfs_close(mfd); vfs_sync_all(); }     /* on disk before the APs start */
+            int aps = smp_start(saved_rsdp_phys);
+            vfs_unlink("/SMPTRY.TMP");
+            kout(aps > 0 ? "[OK] smp\n" : "[INFO] smp: single CPU\n");
+        }
+    }
+
+    /* Потоки служб запускаются ПОСЛЕДНИМИ: этот код исполняется как idle-задача (tid 0), и после их старта
+       он получает CPU только когда все спят. Нельзя, чтобы он в это время держал блокировку ФС. */
+    DBG_MSG("KR", "net_init...");
+    if (net_init() != 0) kout("[WARN] net_init failed (no netd thread)\n");
+    if (storage_start_services() != 0) kout("[WARN] storage services not fully started\n");
+    { extern void ui_jobs_start(void); ui_jobs_start(); }      /* icon launches / desktop.cfg saves run here, not in the timer interrupt */
+
     DBG_MSG("KR", "DIAG: before sti");
     boot_mark("stage 8: sti...");
     __asm__ volatile ("sti" ::: "memory");

@@ -345,11 +345,26 @@ static bool same_content(const char *a, const char *b) {
     return same;
 }
 
+/* true if the whole file can be read back (FHFS verifies checksums while reading) */
+static bool file_readable(const char *path, uint64_t size) {
+    uint8_t *x = (uint8_t *)kmalloc(16384);
+    if (!x) return true;                            /* cannot check: leave it alone */
+    int fd = vfs_open(path, O_RDONLY);
+    uint64_t total = 0;
+    int64_t r = fd >= 0 ? 1 : -1;
+    while (r > 0) { r = vfs_read(fd, x, 16384); if (r > 0) total += (uint64_t)r; }
+    if (fd >= 0) vfs_close(fd);
+    kfree(x);
+    return r == 0 && total == size;
+}
 static bool copy_file(const char *src, const char *dst, uint32_t mode, bool overwrite) {
     vfs_stat_t ss, ds;
     if (vfs_stat(src, &ss) != VFS_OK || ss.type != VFS_TYPE_FILE) return true;
     bool have = vfs_stat(dst, &ds) == VFS_OK;
-    if (have && !overwrite) return true;
+    if (have && !overwrite) {
+        if (file_readable(dst, ds.size)) return true;
+        slog2("[STORAGE] damaged file, restoring from /boot: ", dst); slog("\n");
+    }
     if (have && ds.size == ss.size && same_content(src, dst)) return true;
 
     uint8_t *buf = (uint8_t *)kmalloc(32768);
@@ -442,7 +457,7 @@ static void mount_extra_volumes(void) {
         }
         char mp[64] = "/mnt/";
         s_cat(mp, d->name, sizeof(mp));
-        if (g_root_kind == 1) ensure_dir(mp, 0755);
+        if (g_root_kind == 1 || g_root_kind == 2) { ensure_dir("/mnt", 0755); ensure_dir(mp, 0755); }   /* also on a legacy FAT root, else FHFS volumes never get a mount point */
         if (vfs_mount(d->name, fs, mp, 0) == VFS_OK) {
             slog2("[OK] mounted ", mp); slog2(c->kind == K_FAT ? " (FAT32)\n" : " (FHFS)\n", "");
         } else {
@@ -536,7 +551,7 @@ int storage_init(void (*log)(const char *)) {
         if (try_fhfs_root()) break;
         if (g_first_fat_seen) {
             /* FAT boot volume present but no FHFS yet: give other devices a short grace period */
-            if (++g_fat_wait > 8 && try_legacy_root()) break;
+            if (++g_fat_wait > 24 && try_legacy_root()) break;      /* ~6 s: old IDE/AHCI/USB devices appear late */
         }
         if (round == 0) slog("[STORAGE] waiting for storage devices...\n");
         usb_delay_ms(250);

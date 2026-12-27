@@ -249,13 +249,33 @@ static int panic_append_ctx(char *dst, int pos, const cpu_frame_t *f) {
 
                                                                                     
 extern int vmm_handle_page_fault(uint64_t fault_va, uint64_t err_code);
+extern int vmm_page_is_reserved(uint64_t va);
+extern void sc_fault_kill(void);
+extern void sc_oom_mark(void);
+extern int vmm_map_oom_sink(uint64_t va);
 
+extern void bkl_lock(void);
+extern void bkl_unlock(void);
+static void page_fault_handler_inner(uint8_t num, uint64_t err, cpu_frame_t *frame);
 __attribute__((used))
 static void page_fault_handler_c(uint8_t num, uint64_t err, cpu_frame_t *frame) {
+    int user = (frame->cs & 3) != 0;          /* faults from user mode run kernel code: take the big kernel lock */
+    uint64_t c2 = read_cr2();
+    /* the kernel can hit a lazy page from a syscall that runs without the lock: take it too (recursive) */
+    int lock = user || vmm_page_is_reserved(c2);
+    if (lock) { bkl_lock(); __asm__ volatile ("mov %0, %%cr2" :: "r"(c2)); }   /* the wait may be preempted: keep CR2 */
+    page_fault_handler_inner(num, err, frame);
+    if (lock) bkl_unlock();
+}
+static void page_fault_handler_inner(uint8_t num, uint64_t err, cpu_frame_t *frame) {
     (void)num;
     uint64_t cr2 = read_cr2();
                                                                                                   
-    if (vmm_handle_page_fault(cr2, err)) return;
+    int handled = vmm_handle_page_fault(cr2, err);
+    if (handled == 1) return;
+    if (handled == -2 && !(frame->cs & 3) && vmm_map_oom_sink(cr2)) { sc_oom_mark(); return; }
+    /* out of memory on first touch, or access to a PROT_NONE reservation: kill the process, not the system */
+    if ((frame->cs & 3) && (handled == -2 || vmm_page_is_reserved(cr2))) sc_fault_kill();
     char addr_buf[20], err_buf[20], rip_buf[20], cs_buf[20], rsp_buf[20];
     format_hex(cr2, addr_buf);
     format_hex(err, err_buf);
@@ -403,8 +423,15 @@ __attribute__((naked)) void NAME(void) { \
     ); \
 }
 
+static void exception_dispatch_inner(uint8_t num, uint64_t err, cpu_frame_t *frame);
 __attribute__((used))
 static void exception_dispatch(uint8_t num, uint64_t err, cpu_frame_t *frame) {
+    int user = (frame->cs & 3) != 0;
+    if (user) bkl_lock();
+    exception_dispatch_inner(num, err, frame);
+    if (user) bkl_unlock();
+}
+static void exception_dispatch_inner(uint8_t num, uint64_t err, cpu_frame_t *frame) {
     if (g_isr_handlers[num]) {
         g_isr_handlers[num](num, err, frame);
         return;
@@ -891,6 +918,108 @@ uint64_t timer_isr_c(uint64_t frame_rsp) {
     return next_rsp;
 }
 
+/* ------------------------------------------------------------------------------------------
+ *  SMP: IPIs, application-processor timer, resched vector
+ * ------------------------------------------------------------------------------------------ */
+#define APIC_ICR_LO   0x300
+#define APIC_ICR_HI   0x310
+#define VEC_AP_TIMER  0xF0
+#define VEC_RESCHED   0xF1
+#define VEC_TLB       0xF2
+
+static inline uint64_t ic_irq_save(void) { uint64_t f; __asm__ volatile ("pushfq; popq %0; cli" : "=r"(f) :: "memory"); return f; }
+static inline void ic_irq_restore(uint64_t f) { if (f & 0x200) __asm__ volatile ("sti" ::: "memory"); }
+
+static void apic_icr_wait(void) {
+    for (int i = 0; i < 2000000 && (lapic_read(APIC_ICR_LO) & 0x1000); i++) __asm__ volatile ("pause");
+}
+static void apic_icr_send(uint32_t dest_apic, uint32_t lo) {
+    uint64_t f = ic_irq_save();
+    apic_icr_wait();
+    lapic_write(APIC_ICR_HI, dest_apic << 24);
+    lapic_write(APIC_ICR_LO, lo);
+    ic_irq_restore(f);
+}
+void apic_send_ipi(uint32_t apic_id, uint8_t vector)  { apic_icr_send(apic_id, 0x4000u | vector); }
+void apic_send_init(uint32_t apic_id)                 { apic_icr_send(apic_id, 0x4500u); }
+void apic_send_sipi(uint32_t apic_id, uint8_t page)   { apic_icr_send(apic_id, 0x4600u | page); }
+/* interrupt to the calling CPU itself (immediate sched_yield; no-op before the local APIC is up) */
+void apic_send_self_ipi(uint8_t vector) {
+    if (!g_lapic_base) return;
+    uint64_t f = ic_irq_save();
+    apic_icr_wait();
+    lapic_write(APIC_ICR_LO, 0x44000u | vector);       /* shorthand "self", assert */
+    ic_irq_restore(f);
+}
+
+/* the same sanity check as in timer_isr_c: refuse to iretq into garbage */
+static uint64_t sched_frame_check(uint64_t next_rsp, uint64_t old_rsp) {
+    const uint64_t *f = (const uint64_t *)(uintptr_t)next_rsp;
+    uint64_t cs = f[17], ss = f[20];
+    int ok = (cs == 0x08 && ss == 0x10) || (cs == 0x2B && ss == 0x23);
+    if (!ok) {
+        DBG_VAL("ISR", "BAD IRET FRAME (smp vector), new rsp", next_rsp);
+        DBG_VAL("ISR", "old frame rsp", old_rsp);
+        DBG_PANIC("ISR", "corrupt iretq frame");
+    }
+    return next_rsp;
+}
+
+extern uint64_t sched_tick(uint64_t frame_rsp);
+extern uint64_t sched_ipi(uint64_t frame_rsp);
+
+__attribute__((used)) uint64_t ap_timer_isr_c(uint64_t frame_rsp) {
+    apic_send_eoi(VEC_AP_TIMER);
+    return sched_frame_check(sched_tick(frame_rsp), frame_rsp);
+}
+__attribute__((used)) uint64_t resched_isr_c(uint64_t frame_rsp) {
+    apic_send_eoi(VEC_RESCHED);
+    return sched_frame_check(sched_ipi(frame_rsp), frame_rsp);
+}
+
+#define ISR_STUB_SCHED(NAME, CFUNC) \
+__attribute__((naked)) void NAME(void) { \
+    __asm__ volatile ( \
+        "push $0\n\t" \
+        "push %%rax\n\t" "push %%rbx\n\t" "push %%rcx\n\t" "push %%rdx\n\t" "push %%rbp\n\t" \
+        "push %%rsi\n\t" "push %%rdi\n\t" "push %%r8\n\t" "push %%r9\n\t" "push %%r10\n\t" \
+        "push %%r11\n\t" "push %%r12\n\t" "push %%r13\n\t" "push %%r14\n\t" "push %%r15\n\t" \
+        "mov %%rsp, %%rdi\n\t" \
+        "call " #CFUNC "\n\t" \
+        "mov %%rax, %%rsp\n\t" \
+        "pop %%r15\n\t" "pop %%r14\n\t" "pop %%r13\n\t" "pop %%r12\n\t" "pop %%r11\n\t" \
+        "pop %%r10\n\t" "pop %%r9\n\t" "pop %%r8\n\t" "pop %%rdi\n\t" "pop %%rsi\n\t" \
+        "pop %%rbp\n\t" "pop %%rdx\n\t" "pop %%rcx\n\t" "pop %%rbx\n\t" "pop %%rax\n\t" \
+        "add $8, %%rsp\n\t" \
+        "iretq\n\t" \
+        ::: "memory" \
+    ); \
+}
+ISR_STUB_SCHED(irq_ap_timer, ap_timer_isr_c)
+ISR_STUB_SCHED(irq_resched,  resched_isr_c)
+
+extern void smp_tlb_ipi_handler(void);
+__attribute__((used)) uint64_t tlb_isr_c(uint64_t frame_rsp) {      /* TLB shootdown: no task switch */
+    apic_send_eoi(VEC_TLB);
+    smp_tlb_ipi_handler();
+    return frame_rsp;
+}
+ISR_STUB_SCHED(irq_tlb, tlb_isr_c)
+
+/* Runs on an application processor: same IDT as the boot CPU, own local APIC + timer. */
+void interrupt_ap_init(void) {
+    idt_load();
+    lapic_write(APIC_SVR, 0x100 | 0xFF);
+    lapic_write(APIC_LVT_LINT0, 0x10000 | 0xFF);
+    lapic_write(APIC_LVT_LINT1, 0x10000 | 0xFF);
+    lapic_write(APIC_LVT_ERR,   0x10000 | 0xFF);
+    uint32_t bus = g_apic_bus_freq ? g_apic_bus_freq : 100000000u;
+    uint32_t hz  = g_timer_hz ? g_timer_hz : 100u;
+    lapic_write(APIC_DIV_CONF, 0x03);
+    lapic_write(APIC_INIT_CNT, (bus / 16u) / hz);
+    lapic_write(APIC_LVT_TIMER, 0x20000 | VEC_AP_TIMER);
+}
+
 int interrupt_init(uint64_t ioapic_phys_addr, uint32_t timer_freq_hz) {
     DBG_MSG("KR", "14a interrupt_init: pic");
     for (size_t i = 0; i < IDT_ENTRIES; i++) {
@@ -968,6 +1097,9 @@ int interrupt_init(uint64_t ioapic_phys_addr, uint32_t timer_freq_hz) {
     idt_set_gate(0x5E, irq_nvme_14, cs, 0, IDT_GATE_INT);
     idt_set_gate(0x5F, irq_nvme_15, cs, 0, IDT_GATE_INT);
 
+    idt_set_gate(VEC_AP_TIMER, irq_ap_timer, cs, 0, IDT_GATE_INT);
+    idt_set_gate(VEC_RESCHED,  irq_resched,  cs, 0, IDT_GATE_INT);
+    idt_set_gate(VEC_TLB,      irq_tlb,      cs, 0, IDT_GATE_INT);
     DBG_MSG("KR", "14e idt_load");
     idt_load();
     apic_timer_start(timer_freq_hz ? timer_freq_hz : 100);

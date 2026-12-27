@@ -10,7 +10,7 @@ command -v $CC >/dev/null || { echo "[!] clang не найден"; exit 1; }
 
 mkdir -p build
 
-CFLAGS_KERN="-I. -IResources -IGUI -target x86_64-unknown-none-elf -ffreestanding -fno-builtin -mno-red-zone -mcmodel=kernel -fno-pie -fno-stack-protector -mgeneral-regs-only -O0 -g -Wall -Wextra -std=c11"
+CFLAGS_KERN="-I. -IResources -IGUI -IKernelOther/cpu -target x86_64-unknown-none-elf -ffreestanding -fno-builtin -mno-red-zone -mcmodel=kernel -fno-pie -fno-stack-protector -mgeneral-regs-only -O0 -g -Wall -Wextra -std=c11"
 LDFLAGS_KERN="-m elf_x86_64 -nostdlib -T kernel.ld"
 
 
@@ -35,6 +35,7 @@ $CC $CFLAGS_KERN -c main.c             -o build/main.o
 $CC $CFLAGS_KERN -c MemoryControl.c    -o build/MemoryControl.o
 $CC $CFLAGS_KERN -c InterruptControl.c -o build/InterruptControl.o
 $CC $CFLAGS_KERN -c Scheduler.c        -o build/Scheduler.o
+$CC $CFLAGS_KERN -c KernelOther/cpu/SMP.c -o build/SMP.o
 $CC $CFLAGS_KERN -c Syscall.c          -o build/Syscall.o
 $CC $CFLAGS_KERN -c VFS.c              -o build/VFS.o
 $CC $CFLAGS_KERN -c FAT32.c            -o build/FAT32.o
@@ -84,6 +85,7 @@ $LD_KERN $LDFLAGS_KERN -o build/kernel.bin \
     build/MemoryControl.o  \
     build/InterruptControl.o \
     build/Scheduler.o      \
+    build/SMP.o            \
     build/Syscall.o        \
     build/VFS.o            \
     build/FAT32.o          \
@@ -130,13 +132,34 @@ MUSL_OUT="Resources/musl/out"
 CFLAGS_MUSL="-target x86_64-linux-musl -nostdinc -isystem $MUSL_OUT/include -fno-stack-protector -fno-pic -fno-pie -O2 -g -Wall -std=gnu11"
 LDFLAGS_MUSL="-m elf_x86_64 -static -nostdlib -z max-page-size=4096 -z separate-code -z norelro"
 
+# FreeType для GUI-приложений: если собран libfreetype.so.6 (./build_freetype.sh), calc/MyPC/Settings/TextDemo линкуются
+# динамически (-lfreetype, /lib/libfreetype.so.6) и рисуют TrueType-текст (KernelOther/fxui.h); иначе - статически, со
+# встроенным растровым шрифтом (тот же исходник). FX_GUI_STATIC=1 принудительно выключает динамическую сборку.
+FT_OUT="Resources/freetype/out"
+FT_DYN=0
+if [ "${FX_GUI_STATIC:-0}" != "1" ] && [ -f "$FT_OUT/lib/libfreetype.so.6" ] && [ -f "$MUSL_OUT/lib/libc.so" ] && [ -f "$MUSL_OUT/lib/ld-musl-x86_64.so.1" ]; then
+    FT_DYN=1
+fi
+# build_gui_app <исходник.c> <объект.o> <результат.elf>
+build_gui_app() {
+    if [ "$FT_DYN" = "1" ]; then
+        $CC $CFLAGS_MUSL -DFX_USE_FREETYPE -I$FT_OUT/include -IKernelOther -c "$1" -o "$2"
+        $LD_KERN -m elf_x86_64 --dynamic-linker=/lib/ld-musl-x86_64.so.1 \
+            -z max-page-size=4096 -z separate-code -z norelro -o "$3" \
+            $MUSL_OUT/lib/crt1.o $MUSL_OUT/lib/crti.o "$2" \
+            -L$FT_OUT/lib -L$MUSL_OUT/lib -lfreetype -lc $MUSL_OUT/lib/crtn.o
+    else
+        $CC $CFLAGS_MUSL -IKernelOther -c "$1" -o "$2"
+        $LD_KERN $LDFLAGS_MUSL -o "$3" \
+            $MUSL_OUT/lib/crt1.o $MUSL_OUT/lib/crti.o "$2" \
+            $MUSL_OUT/lib/libc.a $MUSL_OUT/lib/crtn.o
+    fi
+}
+
 rm -f build/calc.elf
 if [ -f "$MUSL_OUT/lib/libc.a" ]; then
     echo "[*] Калькулятор (userspace, musl libc)..."
-    $CC $CFLAGS_MUSL -c SysApps/calc.c -o build/calc.o
-    $LD_KERN $LDFLAGS_MUSL -o build/calc.elf \
-        $MUSL_OUT/lib/crt1.o $MUSL_OUT/lib/crti.o build/calc.o \
-        $MUSL_OUT/lib/libc.a $MUSL_OUT/lib/crtn.o
+    build_gui_app SysApps/calc.c build/calc.o build/calc.elf
     ls -lh build/calc.elf
 elif [ -f SysApps/calc_bare.c ]; then
     echo "[!] musl не собран - собираю старый калькулятор без libc (SysApps/calc_bare.c)"
@@ -150,13 +173,22 @@ fi
 rm -f build/mypc.elf
 if [ -f "$MUSL_OUT/lib/libc.a" ] && [ -f SysApps/MyPC.c ]; then
     echo "[*] My Computer (userspace, musl libc)..."
-    $CC $CFLAGS_MUSL -c SysApps/MyPC.c -o build/mypc.o
-    $LD_KERN $LDFLAGS_MUSL -o build/mypc.elf \
-        $MUSL_OUT/lib/crt1.o $MUSL_OUT/lib/crti.o build/mypc.o \
-        $MUSL_OUT/lib/libc.a $MUSL_OUT/lib/crtn.o
+    build_gui_app SysApps/MyPC.c build/mypc.o build/mypc.elf
     ls -lh build/mypc.elf
 else
     echo "[!] MyPC не собран (нужны musl и SysApps/MyPC.c) - иконка My Computer на панели ничего не запустит"
+fi
+
+rm -f build/fsbench.elf
+if [ -f "$MUSL_OUT/lib/libc.a" ] && [ -f SysApps/FsBench.c ]; then
+    echo "[*] FsBench (userspace, musl libc)..."
+    $CC $CFLAGS_MUSL -c SysApps/FsBench.c -o build/fsbench.o
+    $LD_KERN $LDFLAGS_MUSL -o build/fsbench.elf \
+        $MUSL_OUT/lib/crt1.o $MUSL_OUT/lib/crti.o build/fsbench.o \
+        $MUSL_OUT/lib/libc.a $MUSL_OUT/lib/crtn.o
+    ls -lh build/fsbench.elf
+else
+    echo "[!] FsBench не собран (нужны musl и SysApps/FsBench.c)"
 fi
 
 echo "[*] SysLogs (userspace, отдельно от ядра)..."
@@ -231,6 +263,35 @@ else
     echo "[!] zlib не собран ($ZLIB_OUT/lib/libz.a) или нет SysApps/ZlibTest.c - запусти ./build_zlib.sh, ZlibTest пропущен"
 fi
 
+# libpng (./build_libpng.sh): PngTest статически и динамически (libpng16.so.16 + libz.so.1 из /lib)
+PNG_OUT="Resources/libpng/out"
+rm -f build/pngtest.elf build/pngtest_dyn.elf
+if [ -f "$PNG_OUT/lib/libpng16.a" ] && [ -f "$ZLIB_OUT/lib/libz.a" ] && [ -f "$MUSL_OUT/lib/libc.a" ] && [ -f SysApps/PngTest.c ]; then
+    echo "[*] PngTest..."
+    $CC $CFLAGS_MUSL -I$PNG_OUT/include -I$ZLIB_OUT/include -c SysApps/PngTest.c -o build/pngtest.o
+    $LD_KERN $LDFLAGS_MUSL -o build/pngtest.elf \
+        $MUSL_OUT/lib/crt1.o $MUSL_OUT/lib/crti.o build/pngtest.o \
+        $PNG_OUT/lib/libpng16.a $ZLIB_OUT/lib/libz.a $MUSL_OUT/lib/libc.a $MUSL_OUT/lib/crtn.o
+    if [ "$DYN_OK" = "1" ] && [ -f "$PNG_OUT/lib/libpng16.so.16" ]; then
+        $LD_KERN -m elf_x86_64 --dynamic-linker=/lib/ld-musl-x86_64.so.1 \
+            -z max-page-size=4096 -z separate-code -z norelro -o build/pngtest_dyn.elf \
+            $MUSL_OUT/lib/crt1.o $MUSL_OUT/lib/crti.o build/pngtest.o \
+            -L$PNG_OUT/lib -L$ZLIB_OUT/lib -L$MUSL_OUT/lib -lpng16 -lz -lc $MUSL_OUT/lib/crtn.o
+    fi
+else
+    echo "[!] libpng не собран - запусти ./build_libpng.sh, PngTest пропущен"
+fi
+
+# Desktop Settings (userspace, SysApps/Settings.c): темы + разрешение/поворот/масштаб через FexoxDriverDisplay
+rm -f build/settings.elf
+if [ -f "$MUSL_OUT/lib/libc.a" ] && [ -f SysApps/Settings.c ]; then
+    echo "[*] Desktop Settings (userspace, musl libc)..."
+    build_gui_app SysApps/Settings.c build/settings.o build/settings.elf
+    ls -lh build/settings.elf
+else
+    echo "[!] нет musl или SysApps/Settings.c - Desktop Settings пропущен"
+fi
+
 # libffi (./build_ffi.sh): FfiTest статически (libffi.a) и динамически (libffi.so.8 из /lib)
 FFI_OUT="Resources/libffi/out"
 FFI_OK=0; FFI_DYN_OK=0
@@ -255,6 +316,35 @@ if [ -f "$FFI_OUT/lib/libffi.a" ] && [ -f SysApps/FfiTest.c ] && [ -f "$MUSL_OUT
     fi
 else
     echo "[!] libffi не собран ($FFI_OUT/lib/libffi.a) или нет SysApps/FfiTest.c - запусти ./build_ffi.sh, FfiTest пропущен"
+fi
+
+# FreeType (./build_freetype.sh): FreeTypeTest (проверка библиотеки) и TextDemo (окно с TrueType-текстом).
+# KernelOther/fxtext.h - обёртка для вывода текста в буфер окна (кэш глифов, UTF-8, альфа-смешивание).
+FT_OK=0; FT_DEMO_OK=0; FT_DYN_OK=0
+if [ -f "$FT_OUT/lib/libfreetype.a" ] && [ -f "$MUSL_OUT/lib/libc.a" ]; then
+    if [ -f SysApps/FreeTypeTest.c ]; then
+        echo "[*] FreeTypeTest (userspace, musl + libfreetype.a)..."
+        $CC $CFLAGS_MUSL -I$FT_OUT/include -c SysApps/FreeTypeTest.c -o build/freetypetest.o
+        $LD_KERN $LDFLAGS_MUSL -o build/freetypetest.elf \
+            $MUSL_OUT/lib/crt1.o $MUSL_OUT/lib/crti.o build/freetypetest.o \
+            $FT_OUT/lib/libfreetype.a $MUSL_OUT/lib/libc.a $MUSL_OUT/lib/crtn.o
+        ls -lh build/freetypetest.elf
+        FT_OK=1
+    fi
+    if [ "$FT_DYN" = "1" ] && [ -f SysApps/FreeTypeTest.c ]; then
+        echo "[*] FreeTypeTest (динамический: ld-musl + libfreetype.so.6)..."
+        build_gui_app SysApps/FreeTypeTest.c build/freetypetest_dyn.o build/freetypetest_dyn.elf
+        ls -lh build/freetypetest_dyn.elf
+        FT_DYN_OK=1
+    fi
+    if [ -f SysApps/TextDemo.c ]; then
+        echo "[*] TextDemo (окно с TrueType-текстом)..."
+        build_gui_app SysApps/TextDemo.c build/textdemo.o build/textdemo.elf
+        ls -lh build/textdemo.elf
+        FT_DEMO_OK=1
+    fi
+else
+    echo "[!] FreeType не собран ($FT_OUT/lib/libfreetype.a) - запусти ./build_freetype.sh, FreeTypeTest/TextDemo пропущены"
 fi
 
 echo "[*] Загрузчик UEFI..."
@@ -366,11 +456,20 @@ if command -v mformat >/dev/null; then
         mcopy -o -i "$DATA_FAT" build/calc.elf ::APPS/calc.elf
         echo "[OK] build/calc.elf -> ::APPS/calc.elf"
     fi
+    if [ -f build/settings.elf ]; then
+        mcopy -o -i "$DATA_FAT" build/settings.elf ::APPS/settings.elf
+        echo "[OK] build/settings.elf -> ::APPS/settings.elf"
+    fi
 
     if [ -f build/mypc.elf ]; then
         mcopy -o -i "$DATA_FAT" build/mypc.elf ::APPS/mypc.elf
         echo "[OK] build/mypc.elf -> ::APPS/mypc.elf"
     fi
+	
+	if [ -f build/fsbench.elf ]; then
+		mcopy -o -i "$DATA_FAT" build/fsbench.elf ::APPS/fsbench.elf
+		echo "[OK] build/fsbench.elf -> ::APPS/fsbench.elf"
+	fi
 
     mcopy -i "$DATA_FAT" build/syslogs.elf ::APPS/syslogs.elf
     echo "[OK] build/syslogs.elf -> ::APPS/syslogs.elf"
@@ -406,6 +505,14 @@ if command -v mformat >/dev/null; then
         mc "$ZLIB_OUT/lib/libz.so.1" ::LIB/libz.so.1
         echo "[OK] zlibtest_dyn.elf -> ::APPS/, libz.so.1 -> ::LIB/"
     fi
+    for e in pngtest pngtest_dyn; do
+        if [ -f "build/$e.elf" ]; then mc "build/$e.elf" "::APPS/$e.elf"; fi
+    done
+    if [ -f build/pngtest_dyn.elf ]; then
+        mdd ::LIB
+        mc "$PNG_OUT/lib/libpng16.so.16" ::LIB/libpng16.so.16
+        mc "$ZLIB_OUT/lib/libz.so.1" ::LIB/libz.so.1
+    fi
     if [ "$FFI_OK" = "1" ]; then
         mc build/ffitest.elf ::APPS/ffitest.elf
         echo "[OK] build/ffitest.elf -> ::APPS/ffitest.elf"
@@ -416,6 +523,41 @@ if command -v mformat >/dev/null; then
         mc "$FFI_SO" "::LIB/$(basename "$FFI_SO")"
         echo "[OK] ffitest_dyn.elf -> ::APPS/, $(basename "$FFI_SO") -> ::LIB/"
     fi
+    if [ "$FT_OK" = "1" ]; then
+        mc build/freetypetest.elf ::APPS/freetypetest.elf
+        echo "[OK] build/freetypetest.elf -> ::APPS/freetypetest.elf"
+    fi
+    if [ "$FT_DYN" = "1" ]; then
+        mdd ::LIB
+        mc "$FT_OUT/lib/libfreetype.so.6" ::LIB/libfreetype.so.6
+        echo "[OK] libfreetype.so.6 -> ::LIB/  (calc, My Computer, Settings, TextDemo используют её)"
+    fi
+    if [ "$FT_DYN_OK" = "1" ]; then
+        mc build/freetypetest_dyn.elf ::APPS/freetypetest_dyn.elf
+        echo "[OK] build/freetypetest_dyn.elf -> ::APPS/freetypetest_dyn.elf"
+    fi
+    if [ "$FT_DEMO_OK" = "1" ]; then
+        mc build/textdemo.elf ::APPS/textdemo.elf
+        echo "[OK] build/textdemo.elf -> ::APPS/textdemo.elf"
+    fi
+    # шрифты: ::UI/ копируется ядром в /UI (только если файла там ещё нет). ./build_freetype.sh кладёт DejaVu в Resources/freetype/fonts/
+    if ls Resources/freetype/fonts/*.ttf >/dev/null 2>&1; then
+        mdd ::UI
+        for ttf in Resources/freetype/fonts/*.ttf; do
+            mc "$ttf" "::UI/$(basename "$ttf")"
+            echo "[OK] $(basename "$ttf") -> ::UI/  (ядро при загрузке копирует в /UI)"
+        done
+    elif [ "$FT_OK$FT_DEMO_OK" != "00" ]; then
+        echo "[!] нет шрифтов в Resources/freetype/fonts/ - FreeTypeTest/TextDemo не найдут шрифт (запусти ./build_freetype.sh)"
+    fi
+    # SDK для FPC: заголовки и crt*.o (сами .so уже лежат в ::LIB)
+    mdd ::SDK; mdd ::SDK/include; mdd ::SDK/lib
+    for d in musl zlib libpng freetype libffi; do
+        if [ -d "Resources/$d/out/include" ]; then mc -s Resources/$d/out/include/* ::SDK/include/; fi
+    done
+    if ls KernelOther/*.h >/dev/null 2>&1; then mc KernelOther/*.h ::SDK/include/; fi
+    for o in crt1.o crti.o crtn.o; do mc "$MUSL_OUT/lib/$o" ::SDK/lib/$o; done
+    echo "[OK] SDK для FPC -> ::SDK/"
 else
     echo "[!] mtools нет — pacman -S mingw-w64-ucrt-x86_64-mtools"
 fi

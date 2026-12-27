@@ -1261,10 +1261,18 @@ int vmm_map_user(virt_addr_t va, phys_addr_t pa, bool rw, bool exec) {
 #define VMM_PAGE_SHARED   1                                             
 #define VMM_PAGE_FOREIGN  2                                 
 
+/* Demand paging.  A NOT-present PTE with PTE_LAZY set is a reserved anonymous page: the frame is
+   allocated and zeroed on first touch.  PTE_W / PTE_NX keep the protection, PTE_NOACC = PROT_NONE.
+   (Bits 9/10 mean COW/SHARED only in present entries.) */
+#define PTE_LAZY     (1ULL << 9)
+#define PTE_NOACC    (1ULL << 10)
+
 static uint16_t *g_pg_ref = NULL;
+static phys_addr_t g_oom_sink = (phys_addr_t)-1;   /* spare frame: lets a syscall finish when RAM runs out */
 
 static void cow_init(void) {
     if (g_pg_ref || g_pmm_ram_frames == 0) return;
+    g_oom_sink = pmm_alloc_frame();
     g_pg_ref = (uint16_t *)kmalloc(g_pmm_ram_frames * sizeof(uint16_t));
     if (g_pg_ref) kmemset(g_pg_ref, 0, g_pmm_ram_frames * sizeof(uint16_t));
     else DBG_MSG("VMM", "cow_init: kmalloc failed, fork disabled");
@@ -1370,32 +1378,126 @@ int vmm_cow_break(virt_addr_t va) { return vmm_cow_break_in(cow_cur_cr3(), va); 
                                                                                
                                                                              
                                                                         
-int vmm_handle_page_fault(uint64_t fault_va, uint64_t err_code) {
-    if ((err_code & 0x3) != 0x3) return 0;                                 
-    if (fault_va > USER_VIRT_LIMIT) return 0;
-    return vmm_cow_break(fault_va) == 0 ? 1 : 0;
+/* 1 = page is there now, 0 = not a usable reservation, -2 = out of memory */
+int vmm_demand_fault(virt_addr_t va) {
+    va &= PAGE_MASK;
+    if (va > USER_VIRT_LIMIT) return 0;
+    spinlock_acquire(&g_vmm.lock);
+    pte_t *e = vmm_walk_table((pte_t *)phys_access(cow_cur_cr3()), va, false);
+    int r = 0;
+    if (e && (*e & PTE_P)) {
+        r = 1;                                  /* another thread populated it first */
+    } else if (e && (*e & PTE_LAZY) && !(*e & PTE_NOACC)) {
+        phys_addr_t pa = vmm_alloc_low_frame();
+        if (pa == (phys_addr_t)-1 || !pa_in_ram(pa)) {
+            r = -2;
+        } else {
+            kmemset(phys_access(pa), 0, PAGE_SIZE);
+            *e = pte_make(pa, PTE_P | PTE_U | (*e & (PTE_W | PTE_NX)));
+            cpu_invlpg(va);
+            r = 1;
+            /* fault-around: also fill the rest of this 64 KiB block, 16x fewer faults on app start */
+            unsigned me = (va >> 12) & 15;
+            pte_t *first = e - me;                  /* same page table: 16 entries never cross it */
+            for (unsigned i = 0; i < 16; i++) {
+                pte_t x = first[i];
+                if ((x & PTE_P) || !(x & PTE_LAZY) || (x & PTE_NOACC)) continue;
+                phys_addr_t p = vmm_alloc_low_frame();
+                if (p == (phys_addr_t)-1 || !pa_in_ram(p)) break;
+                kmemset(phys_access(p), 0, PAGE_SIZE);
+                first[i] = pte_make(p, PTE_P | PTE_U | (x & (PTE_W | PTE_NX)));
+            }
+        }
+    }
+    spinlock_release(&g_vmm.lock);
+    return r;
 }
 
-                                                                                    
+/* 1 = handled, 0 = real fault, -2 = out of memory */
+int vmm_handle_page_fault(uint64_t fault_va, uint64_t err_code) {
+    if (fault_va > USER_VIRT_LIMIT) return 0;
+    if (!(err_code & 0x1)) return vmm_demand_fault(fault_va);       /* not present */
+    if (!(err_code & 0x2)) return 0;
+    int r = vmm_cow_break(fault_va);
+    return r == 0 ? 1 : (r == -2 ? -2 : 0);
+}
+
+/* Out of memory while the KERNEL touches a user page. Nothing can be allocated and the syscall cannot be
+   unwound, so map the spare frame there: the copy completes harmlessly and the process is killed on the way
+   out. The page table already exists, so this never fails for a reserved or COW page. */
+int vmm_map_oom_sink(uint64_t va) {
+    va &= PAGE_MASK;
+    if (va > USER_VIRT_LIMIT || g_oom_sink == (phys_addr_t)-1) return 0;
+    spinlock_acquire(&g_vmm.lock);
+    pte_t *e = vmm_walk_table((pte_t *)phys_access(cow_cur_cr3()), va, false);
+    int ok = e && ((*e & PTE_P) ? (*e & PTE_COW) != 0 : ((*e & PTE_LAZY) && !(*e & PTE_NOACC)));
+    if (ok) {
+        if ((*e & PTE_P) && !(*e & PTE_FOREIGN)) pg_put(*e & PTE_ADDR_MASK);
+        kmemset(phys_access(g_oom_sink), 0, PAGE_SIZE);
+        *e = pte_make(g_oom_sink, PTE_P | PTE_U | PTE_W | PTE_NX | PTE_FOREIGN);
+        cpu_invlpg(va);
+    }
+    spinlock_release(&g_vmm.lock);
+    return ok;
+}
+
+int vmm_page_is_reserved(uint64_t va) {
+    if (va > USER_VIRT_LIMIT) return 0;
+    pte_t *e = vmm_walk_table((pte_t *)phys_access(cow_cur_cr3()), va & PAGE_MASK, false);
+    return e && !(*e & PTE_P) && (*e & PTE_LAZY);
+}
+
+/* Reserve one anonymous page in the current address space (replaces whatever was there). */
+int vmm_user_reserve_page(virt_addr_t va, bool rw, bool exec, bool access) {
+    va &= PAGE_MASK;
+    if (va > USER_VIRT_LIMIT) return -1;
+    spinlock_acquire(&g_vmm.lock);
+    pte_t *e = vmm_walk_table((pte_t *)phys_access(cow_cur_cr3()), va, true);
+    if (!e) { spinlock_release(&g_vmm.lock); return -2; }
+    if ((*e & PTE_P) && !(*e & PTE_FOREIGN)) pg_put(*e & PTE_ADDR_MASK);
+    *e = PTE_LAZY | (rw ? PTE_W : 0) | (exec ? 0 : PTE_NX) | (access ? 0 : PTE_NOACC);
+    cpu_invlpg(va);
+    spinlock_release(&g_vmm.lock);
+    return 0;
+}
+
+/* mremap: move an entry (present or reserved) without copying; dst must already have a page table. */
+void vmm_user_move_page(virt_addr_t from, virt_addr_t to) {
+    spinlock_acquire(&g_vmm.lock);
+    pte_t *p4 = (pte_t *)phys_access(cow_cur_cr3());
+    pte_t *s = vmm_walk_table(p4, from, false);
+    pte_t *d = vmm_walk_table(p4, to, false);
+    if (s && d && *s) {
+        *d = *s;
+        *s = 0;
+        cpu_invlpg(from);
+        cpu_invlpg(to);
+    }
+    spinlock_release(&g_vmm.lock);
+}
+
+/* Call before the kernel writes into a user buffer. */
 int vmm_cow_prepare_range(virt_addr_t va, uint64_t len) {
     if (len == 0) return 0;
     virt_addr_t end = (va + len - 1) & PAGE_MASK;
     for (virt_addr_t p = va & PAGE_MASK; ; p += PAGE_SIZE) {
-        int r = vmm_cow_break(p);
-        if (r == -2) return -2;
+        if (vmm_demand_fault(p) == -2) return -2;
+        if (vmm_cow_break(p) == -2) return -2;
         if (p >= end) break;
     }
     return 0;
 }
 
-                                                                          
-                                           
 int vmm_user_release_page(virt_addr_t va) {
     va &= PAGE_MASK;
     if (va > USER_VIRT_LIMIT) return 0;
     spinlock_acquire(&g_vmm.lock);
     pte_t *e = vmm_walk_table((pte_t *)phys_access(cow_cur_cr3()), va, false);
-    if (!e || !(*e & PTE_P)) { spinlock_release(&g_vmm.lock); return 0; }
+    if (!e || !(*e & PTE_P)) {
+        if (e) *e = 0;                          /* drop a reservation too */
+        spinlock_release(&g_vmm.lock);
+        return 0;
+    }
     pte_t old = *e;
     *e = 0;
     cpu_invlpg(va);
@@ -1480,7 +1582,10 @@ phys_addr_t vmm_fork_user_space(phys_addr_t src_pml4_phys) {
                 pte_t *d1 = (pte_t *)phys_access(d1pa);
                 for (size_t i1 = 0; i1 < 512; i1++) {
                     pte_t e = s1[i1];
-                    if (!(e & PTE_P)) continue;
+                    if (!(e & PTE_P)) {
+                        if (e & PTE_LAZY) d1[i1] = e;       /* child inherits reservations */
+                        continue;
+                    }
                     if (!(e & PTE_FOREIGN)) {
                         pg_ref_inc(e & PTE_ADDR_MASK);
                         if (!(e & PTE_SHARED) && (e & PTE_W)) {

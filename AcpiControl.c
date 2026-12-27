@@ -139,6 +139,8 @@ typedef struct __attribute__((packed)) {
  
 
 
+static const acpi_sdt_header_t *g_madt = NULL;     /* "APIC" table: CPU list for the SMP start-up */
+
 static int      g_fadt_ok         = 0;
 static uint32_t g_smi_cmd         = 0;
 static uint8_t  g_acpi_enable_val = 0;
@@ -216,6 +218,7 @@ static int parse_s5(const uint8_t *tbl, uint32_t len, uint8_t *out_a, uint8_t *o
 
 
 int acpi_init(uint64_t rsdp_phys) {
+    g_madt = NULL;
     g_fadt_ok = 0;
     g_s5_found = 0;
     g_reset_supported = 0;
@@ -275,6 +278,8 @@ int acpi_init(uint64_t rsdp_phys) {
         const acpi_sdt_header_t *hdr = (const acpi_sdt_header_t *)phys_to_kvirt(tbl_phys);
         if (memcmp_local(hdr->signature, "FACP", 4) == 0) {
             if (checksum_ok(hdr, hdr->length)) fadt = (const acpi_fadt_t *)hdr;
+        } else if (memcmp_local(hdr->signature, "APIC", 4) == 0) {
+            if (checksum_ok(hdr, hdr->length)) g_madt = hdr;
         } else if (memcmp_local(hdr->signature, "SSDT", 4) == 0) {
             if (ssdt_count < MAX_SSDT) ssdt_list[ssdt_count++] = hdr;
         }
@@ -414,4 +419,27 @@ void cpu_triple_fault_reset(void) {
     __asm__ volatile ("lidt %0" : : "m"(idtr));
     __asm__ volatile ("int $0x03");
     for (;;) __asm__ volatile ("hlt");
+}
+
+/* Enabled CPUs from the MADT (local APIC ids, 8-bit xAPIC ids only; x2APIC ids >= 255 are ignored).
+   Returns the count (0 = no MADT).  The boot CPU is part of the list. */
+int acpi_get_cpu_apic_ids(uint8_t *ids, int max) {
+    if (!g_madt || max <= 0) return 0;
+    const uint8_t *p   = (const uint8_t *)g_madt + 44;          /* 36 byte header + local APIC address + flags */
+    const uint8_t *end = (const uint8_t *)g_madt + g_madt->length;
+    int n = 0;
+    while (p + 2 <= end) {
+        uint8_t type = p[0], len = p[1];
+        if (len < 2 || p + len > end) break;
+        uint32_t id = 0xFFFFFFFFu, flags = 0;
+        if (type == 0 && len >= 8)  { id = p[3]; memcpy(&flags, p + 4, 4); }
+        else if (type == 9 && len >= 16) { memcpy(&id, p + 4, 4); memcpy(&flags, p + 8, 4); }
+        if (id < 255 && (flags & 3u)) {                          /* enabled, or can be enabled (online capable) */
+            int dup = 0;
+            for (int i = 0; i < n; i++) if (ids[i] == id) dup = 1;
+            if (!dup && n < max) ids[n++] = (uint8_t)id;
+        }
+        p += len;
+    }
+    return n;
 }

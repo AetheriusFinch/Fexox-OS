@@ -14,6 +14,7 @@ extern "C" {
 #include "FexoxHybridFS.h"
 #include "VFS.h"
 #include "Scheduler.h"
+#include "SMP.h"
 #include "ELF64.h"
 #include "debug_out.h"
 #include "png.h"
@@ -78,6 +79,11 @@ extern void     vmm_destroy_user_space(uint64_t pml4_phys);
 extern int      vmm_cow_ready(void);
 extern int      vmm_cow_break(uint64_t va);
 extern int      vmm_user_release_page(uint64_t va);
+extern int      vmm_user_reserve_page(uint64_t va, bool rw, bool exec, bool access);
+extern void     vmm_user_move_page(uint64_t from, uint64_t to);
+extern int      vmm_demand_fault(uint64_t va);
+extern int      vmm_page_is_reserved(uint64_t va);
+extern void     pmm_get_stats(uint64_t *total_frames, uint64_t *free_frames);
 #define VMM_PAGE_OWNED    0
 #define VMM_PAGE_SHARED   1
 #define VMM_PAGE_FOREIGN  2
@@ -155,7 +161,8 @@ typedef struct {
                                                                          
                                                                          
                                                                             
-#define SC_VMA_MAX        64
+#define SC_VMA_INIT       64          /* first allocation, then doubles */
+#define SC_VMA_LIMIT      65536       /* same order as Linux max_map_count */
 #define SC_VMA_ANON       1
 #define SC_VMA_FILECOPY   2
 
@@ -181,7 +188,8 @@ typedef struct sc_proc {
     uint64_t cpu_ns;                                                
     uint64_t child_cpu_ns;                                                           
     uint64_t brk_current, brk_mapped, mmap_next;
-    sc_vma_t vma[SC_VMA_MAX];
+    sc_vma_t *vma;                   /* grows on demand; owned by the group leader */
+    uint32_t  vma_cap;
     char     cwd[VFS_MAX_PATH];
     sc_file_t files[SC_FD_MAX];
 
@@ -201,6 +209,7 @@ typedef struct sc_proc {
     uint32_t        vm_owner;                                                                          
     vfs_cred_t cred;                 /* uid/gid/euid/egid/groups (zero = root) */
     uint32_t   suid, sgid;           /* saved set-user/group-id */
+    bool       oom_doomed;           /* ran out of memory inside a syscall: kill on return */
 } sc_proc_t;
 
 static sc_proc_t *g_procs[SC_PROC_MAX];
@@ -212,6 +221,7 @@ static sc_proc_t *sc_cur(void);
 static sc_proc_t *sc_thr(void);
 #define g_files       (sc_cur()->files)
 #define g_vma         (sc_cur()->vma)
+#define g_vma_cap     (sc_cur()->vma_cap)
 #define g_brk_current (sc_cur()->brk_current)
 #define g_brk_mapped  (sc_cur()->brk_mapped)
 #define g_mmap_next   (sc_cur()->mmap_next)
@@ -284,6 +294,7 @@ static void sc_proc_free(sc_proc_t *p) {
         if (g_procs[i] == p) { g_procs[i] = NULL; break; }
     }
     sc_irq_restore(fl);
+    if (p->vma) { kfree(p->vma); p->vma = NULL; p->vma_cap = 0; }
     if (p != &g_proc0) kfree(p);
 }
 
@@ -476,20 +487,62 @@ static uint64_t mmap_bump_alloc(uint64_t size) {
 
 
 
-static void sc_vma_record(uint8_t kind, uint64_t va, uint64_t pa, uint64_t npages, bool rw, bool exec) {
-    for (int i = 0; i < SC_VMA_MAX; i++) {
-        if (!g_vma[i].used) {
-            g_vma[i].used = true; g_vma[i].kind = kind;
-            g_vma[i].va = va; g_vma[i].pa = pa; g_vma[i].npages = npages;
-            g_vma[i].rw = rw; g_vma[i].exec = exec;
-            return;
+/* make sure at least `need` slots are free */
+static int sc_vma_reserve(uint32_t need) {
+    uint32_t avail = 0;
+    for (uint32_t i = 0; i < g_vma_cap; i++) if (!g_vma[i].used) avail++;
+    if (avail >= need) return 0;
+    uint32_t cap = g_vma_cap ? g_vma_cap * 2 : SC_VMA_INIT;
+    if (cap > SC_VMA_LIMIT) return -1;
+    sc_vma_t *n = (sc_vma_t *)kmalloc((uint64_t)cap * sizeof(sc_vma_t));
+    if (!n) return -1;
+    memset(n, 0, (size_t)cap * sizeof(sc_vma_t));
+    if (g_vma) { memcpy(n, g_vma, (size_t)g_vma_cap * sizeof(sc_vma_t)); kfree(g_vma); }
+    g_vma = n; g_vma_cap = cap;
+    return 0;
+}
+
+static void sc_vma_add(const sc_vma_t *src) {
+    for (uint32_t i = 0; i < g_vma_cap; i++)
+        if (!g_vma[i].used) { g_vma[i] = *src; return; }
+}
+
+/* cut [va, va + npages) out of every record; a hole in the middle splits one record in two */
+static int sc_vma_remove(uint64_t va, uint64_t npages) {
+    if (sc_vma_reserve(1) != 0) return -1;          /* before changing anything */
+    uint64_t end = va + (npages << PAGE_SHIFT);
+    for (uint32_t i = 0; i < g_vma_cap; i++) {
+        sc_vma_t *v = &g_vma[i];
+        if (!v->used) continue;
+        uint64_t v_end = v->va + (v->npages << PAGE_SHIFT);
+        if (end <= v->va || va >= v_end) continue;
+        if (va <= v->va && end >= v_end) {
+            memset(v, 0, sizeof(*v));
+        } else if (va <= v->va) {
+            uint64_t cut = end - v->va;
+            v->va += cut; v->pa += cut; v->npages -= cut >> PAGE_SHIFT;
+        } else if (end >= v_end) {
+            v->npages = (va - v->va) >> PAGE_SHIFT;
+        } else {
+            sc_vma_t tail = *v;
+            tail.va = end; tail.pa += end - v->va; tail.npages = (v_end - end) >> PAGE_SHIFT;
+            v->npages = (va - v->va) >> PAGE_SHIFT;
+            sc_vma_add(&tail);                      /* only one record can contain the whole hole */
         }
     }
-     
+    return 0;
+}
+
+static void sc_vma_record(uint8_t kind, uint64_t va, uint64_t pa, uint64_t npages, bool rw, bool exec) {
+    if (sc_vma_remove(va, npages) != 0 || sc_vma_reserve(1) != 0) return;   /* MAP_FIXED replaces old records */
+    sc_vma_t n;
+    memset(&n, 0, sizeof(n));
+    n.used = true; n.kind = kind; n.va = va; n.pa = pa; n.npages = npages; n.rw = rw; n.exec = exec;
+    sc_vma_add(&n);
 }
 
 static sc_vma_t *sc_vma_containing(uint64_t va) {
-    for (int i = 0; i < SC_VMA_MAX; i++) {
+    for (uint32_t i = 0; i < g_vma_cap; i++) {
         if (g_vma[i].used && va >= g_vma[i].va &&
             va < g_vma[i].va + (g_vma[i].npages << PAGE_SHIFT))
             return &g_vma[i];
@@ -534,6 +587,29 @@ static bool sc_user_page_present(uint64_t va, uint64_t *pa_out) {
 }
 
  
+static bool sc_user_unmap_page(uint64_t va);
+
+/* mapped now, or reserved for demand paging */
+static bool sc_user_page_valid(uint64_t va) {
+    return sc_user_page_present(va, NULL) || vmm_page_is_reserved(va);
+}
+
+#define SC_MAX_NOACCESS_PAGES (1ULL << 22)      /* 16 GiB of PROT_NONE costs 32 MiB of page tables */
+
+/* all-or-nothing lazy reservation */
+static int sc_reserve_range(uint64_t va, uint64_t npages, bool rw, bool exec, bool access) {
+    uint64_t total = 0, freef = 0;
+    pmm_get_stats(&total, &freef);
+    if (npages > (access ? total : SC_MAX_NOACCESS_PAGES)) return -1;
+    for (uint64_t i = 0; i < npages; i++) {
+        if (vmm_user_reserve_page(va + (i << PAGE_SHIFT), rw, exec, access) != 0) {
+            while (i--) vmm_user_release_page(va + (i << PAGE_SHIFT));
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static bool sc_user_unmap_page(uint64_t va) {
     uint64_t *pte = sc_find_pte(va & PAGE_MASK);
     if (!pte || !(*pte & PTE_P)) return false;
@@ -703,6 +779,7 @@ static inline void sc_check_exit_request(void) {
     if (t && ui_exit_requested((int32_t)t->tid)) {
         ui_exit_request_clear((int32_t)t->tid);
         DBG_MSG("SC", "window closed by user -> terminating process");
+        bkl_lock();                                   /* this call may come from a syscall that runs without the lock */
         sc_exit(0);
     }
 }
@@ -730,6 +807,10 @@ static int64_t sc_exit_group(uint64_t code) {
     sc_group_kill_others(p, t ? t->tid : SC_NO_TID);
     return sc_exit(code);
 }
+
+/* called by the page fault handler (with the BKL held): does not return */
+void sc_fault_kill(void) { sc_exit_group(128 + 11); }
+void sc_oom_mark(void)   { sc_cur()->oom_doomed = true; }
 
  
 
@@ -787,10 +868,11 @@ static void fork_child_trampoline(void *arg) {
     if (c.fs_base)
         __asm__ volatile ("wrmsr" :: "c"(SC_MSR_FS_BASE), "a"((uint32_t)c.fs_base),
                                      "d"((uint32_t)(c.fs_base >> 32)) : "memory");
-    if (c.set_tid_ptr && sc_user_page_present(c.set_tid_ptr, NULL)) {
+    if (c.set_tid_ptr && sc_user_page_valid(c.set_tid_ptr)) {
         task_t *me = sched_current();
         if (me) *(uint32_t *)(uintptr_t)c.set_tid_ptr = me->tid;
     }
+    bkl_release_all();                      /* going to user mode: the kernel lock must not travel with us */
     __asm__ volatile (
         "pushq $0x23\n\t"                                  
         "pushq 8(%%rax)\n\t"                               
@@ -860,7 +942,14 @@ static int64_t sc_fork_ex(uint64_t flags, uint64_t child_stack, uint64_t ptid, u
     }
 
                                                                         
+    sc_vma_t *vcopy = NULL;
+    if (pp->vma_cap) {
+        vcopy = (sc_vma_t *)kmalloc((uint64_t)pp->vma_cap * sizeof(sc_vma_t));
+        if (!vcopy) { vmm_destroy_user_space(child_pml4); kfree(fc); sc_proc_free(cp); return -(int64_t)ENOMEM; }
+        memcpy(vcopy, pp->vma, (size_t)pp->vma_cap * sizeof(sc_vma_t));
+    }
     memcpy(cp, pp, sizeof(*cp));
+    cp->vma = vcopy;                     /* never share the parent's table */
     cp->state = SC_PROC_RUN; cp->ppid = pp->pid; cp->tid = SC_NO_TID;
     cp->exit_code = 0; cp->cpu_ns = 0; cp->child_cpu_ns = 0;
     cp->term_sig = 0; cp->sigpending = 0;
@@ -1081,7 +1170,8 @@ static int64_t sc_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr
         if (p->sigact[sg].handler != SC_SIG_IGN) memset(&p->sigact[sg], 0, sizeof(p->sigact[sg]));
     p->sigpending = 0; p->term_sig = 0; p->clear_child_tid = 0;
     memset(&p->altstack, 0, sizeof(p->altstack));
-    memset(p->vma, 0, sizeof(p->vma));
+    if (p->vma) kfree(p->vma);
+    p->vma = NULL; p->vma_cap = 0;
     p->brk_current = p->brk_mapped = USER_HEAP_BASE;
     p->mmap_next   = USER_MMAP_BASE;
     uint64_t fl = sc_irq_save();
@@ -1518,21 +1608,8 @@ static int64_t sc_brk(uint64_t new_brk) {
         uint64_t npages    = (map_end - map_start) >> PAGE_SHIFT;
 
         if (npages > 0) {
-            uint64_t pa = pmm_alloc_frames((size_t)npages, 1);
-            if (pa == (uint64_t)-1) return -(int64_t)ENOMEM;
-
-             
-            uint8_t *kp = (uint8_t *)(uintptr_t)(pa + DIRECT_MAP_OFFSET);
-            memset(kp, 0, (size_t)(npages << PAGE_SHIFT));
-
-            for (uint64_t i = 0; i < npages; i++) {
-                int r = vmm_map_user(map_start + (i << PAGE_SHIFT),
-                                     pa + (i << PAGE_SHIFT), true, false);
-                if (r != 0) {
-                    pmm_free_frames(pa, (size_t)npages);
-                    return -(int64_t)ENOMEM;
-                }
-            }
+            if (sc_reserve_range(map_start, npages, true, false, true) != 0)
+                return -(int64_t)ENOMEM;
             g_brk_mapped = map_end;
         }
     }
@@ -1556,10 +1633,13 @@ static int64_t sc_mmap(uint64_t addr, uint64_t length, uint64_t prot,
     if (length == 0) return -(int64_t)EINVAL;
 
     uint64_t npages = (ROUND_UP(length, PAGE_SIZE)) >> PAGE_SHIFT;
+    if (npages == 0 || npages > SC_MAX_NOACCESS_PAGES) return -(int64_t)ENOMEM;
     bool rw   = (prot & PROT_WRITE) != 0;
     bool exec = (prot & PROT_EXEC)  != 0;
 
      
+    if (sc_vma_reserve(2) != 0) return -(int64_t)ENOMEM;   /* old record split + new one */
+
     uint64_t va;
     if ((flags & MAP_FIXED) && addr != 0) {
         va = ROUND_DOWN(addr, PAGE_SIZE);
@@ -1572,23 +1652,27 @@ static int64_t sc_mmap(uint64_t addr, uint64_t length, uint64_t prot,
     }
 
     if (flags & MAP_ANONYMOUS) {
-         
-        uint64_t pa = pmm_alloc_frames((size_t)npages, 1);
-        if (pa == (uint64_t)-1) return -(int64_t)ENOMEM;
-
-        uint8_t *kp = (uint8_t *)(uintptr_t)(pa + DIRECT_MAP_OFFSET);
-        memset(kp, 0, (size_t)(npages << PAGE_SHIFT));
-
-        int pkind = (flags & MAP_SHARED) ? VMM_PAGE_SHARED : VMM_PAGE_OWNED;
-        for (uint64_t i = 0; i < npages; i++) {
-            int r = vmm_map_user_ex(va + (i << PAGE_SHIFT),
-                                    pa + (i << PAGE_SHIFT), rw, exec, pkind);
-            if (r != 0) {
-                pmm_free_frames(pa, (size_t)npages);
-                return -(int64_t)ENOMEM;
+        bool access = prot != PROT_NONE;
+        if (!(flags & MAP_SHARED)) {
+            /* private: frames are allocated on first touch */
+            if (sc_reserve_range(va, npages, rw, exec, access) != 0) return -(int64_t)ENOMEM;
+        } else {
+            /* shared must exist before fork(), so allocate now - but page by page */
+            for (uint64_t i = 0; i < npages; i++) {
+                uint64_t pa = pmm_alloc_frames(1, 1);
+                int r = -1;
+                if (pa != (uint64_t)-1) {
+                    memset((void *)(uintptr_t)(pa + DIRECT_MAP_OFFSET), 0, PAGE_SIZE);
+                    r = vmm_map_user_ex(va + (i << PAGE_SHIFT), pa, rw, exec, VMM_PAGE_SHARED);
+                    if (r != 0) pmm_free_frames(pa, 1);
+                }
+                if (r != 0) {
+                    while (i--) vmm_user_release_page(va + (i << PAGE_SHIFT));
+                    return -(int64_t)ENOMEM;
+                }
             }
         }
-        sc_vma_record(SC_VMA_ANON, va, pa, npages, rw, exec);
+        sc_vma_record(SC_VMA_ANON, va, 0, npages, rw, exec);
         return (int64_t)va;
     }
 
@@ -1598,38 +1682,47 @@ static int64_t sc_mmap(uint64_t addr, uint64_t length, uint64_t prot,
     if (!f || f->is_pipe_read || f->is_pipe_write) return -(int64_t)EBADF;
 
      
-    uint64_t pa = pmm_alloc_frames((size_t)npages, 1);
-    if (pa == (uint64_t)-1) return -(int64_t)ENOMEM;
+    /* read through a 64 KiB bounce buffer into single frames: no large contiguous block needed */
+    uint64_t total_fr = 0, free_fr = 0;
+    pmm_get_stats(&total_fr, &free_fr);
+    if (npages > free_fr) return -(int64_t)ENOMEM;
+    uint8_t *chunk = (uint8_t *)kmalloc(16 * PAGE_SIZE);
+    if (!chunk) return -(int64_t)ENOMEM;
 
-     
-    uint8_t *kbuf = (uint8_t *)(uintptr_t)(pa + DIRECT_MAP_OFFSET);
-    memset(kbuf, 0, (size_t)(npages << PAGE_SHIFT));
-
-     
     int64_t saved_pos = vfs_seek(f->vfs_fd, 0, 1);
-    int64_t seek_r = vfs_seek(f->vfs_fd, (int64_t)offset, 0);
-    if (seek_r < 0) {
-        pmm_free_frames(pa, (size_t)npages);
-        return -(int64_t)EINVAL;
-    }
+    if (vfs_seek(f->vfs_fd, (int64_t)offset, 0) < 0) { kfree(chunk); return -(int64_t)EINVAL; }
 
-    int64_t nr = vfs_read(f->vfs_fd, kbuf, (uint64_t)(npages << PAGE_SHIFT));
-    if (saved_pos >= 0) vfs_seek(f->vfs_fd, saved_pos, 0);
-    if (nr < 0) {
-        pmm_free_frames(pa, (size_t)npages);
-        return -(int64_t)EIO;
-    }
-
-     
-    for (uint64_t i = 0; i < npages; i++) {
-        int r = vmm_map_user(va + (i << PAGE_SHIFT),
-                             pa + (i << PAGE_SHIFT), rw, exec);
-        if (r != 0) {
-            pmm_free_frames(pa, (size_t)npages);
-            return -(int64_t)ENOMEM;
+    int64_t err = 0;
+    uint64_t done = 0;
+    bool eof = false;
+    while (done < npages && !err) {
+        uint64_t n = (npages - done) < 16 ? (npages - done) : 16;
+        uint64_t want = n << PAGE_SHIFT, got = 0;
+        while (!eof && got < want) {
+            int64_t nr = vfs_read(f->vfs_fd, chunk + got, want - got);
+            if (nr < 0) { err = -(int64_t)EIO; break; }
+            if (nr == 0) eof = true;
+            got += (uint64_t)nr;
+        }
+        if (err) break;
+        memset(chunk + got, 0, (size_t)(want - got));
+        for (uint64_t i = 0; i < n; i++) {
+            uint64_t pa = pmm_alloc_frames(1, 1);
+            if (pa == (uint64_t)-1) { err = -(int64_t)ENOMEM; break; }
+            memcpy((void *)(uintptr_t)(pa + DIRECT_MAP_OFFSET), chunk + (i << PAGE_SHIFT), PAGE_SIZE);
+            if (vmm_map_user(va + (done << PAGE_SHIFT), pa, rw, exec) != 0) {
+                pmm_free_frames(pa, 1); err = -(int64_t)ENOMEM; break;
+            }
+            done++;
         }
     }
-    sc_vma_record(SC_VMA_FILECOPY, va, pa, npages, rw, exec);
+    if (saved_pos >= 0) vfs_seek(f->vfs_fd, saved_pos, 0);
+    kfree(chunk);
+    if (err) {
+        while (done--) vmm_user_release_page(va + (done << PAGE_SHIFT));
+        return err;
+    }
+    sc_vma_record(SC_VMA_FILECOPY, va, 0, npages, rw, exec);
     return (int64_t)va;
 }
 
@@ -1646,25 +1739,9 @@ static int64_t sc_munmap(uint64_t addr, uint64_t length) {
     uint64_t va     = ROUND_DOWN(addr, PAGE_SIZE);
     uint64_t npages = ROUND_UP(length, PAGE_SIZE) >> PAGE_SHIFT;
                                                                                                               
+    if (sc_vma_remove(va, npages) != 0) return -(int64_t)ENOMEM;
     for (uint64_t i = 0; i < npages; i++)
         vmm_user_release_page(va + (i << PAGE_SHIFT));
-    sc_vma_t *v = sc_vma_containing(va);
-    if (v) {
-        uint64_t v_end = v->va + (v->npages << PAGE_SHIFT);
-        uint64_t u_end = va + (npages << PAGE_SHIFT);
-        if (va <= v->va && u_end >= v_end) {                                       
-            memset(v, 0, sizeof(*v));
-        } else if (va > v->va && u_end >= v_end) {                            
-            v->npages = (va - v->va) >> PAGE_SHIFT;
-        } else if (va <= v->va && u_end < v_end) {                            
-            uint64_t cut = (u_end - v->va) >> PAGE_SHIFT;
-            v->va += cut << PAGE_SHIFT;
-            v->pa += cut << PAGE_SHIFT;
-            v->npages -= cut;
-        } else {                                                                                           
-            memset(v, 0, sizeof(*v));
-        }
-    }
     return 0;
 }
 static int64_t sc_mprotect(uint64_t addr, uint64_t length, uint64_t prot) {
@@ -1675,7 +1752,7 @@ static int64_t sc_mprotect(uint64_t addr, uint64_t length, uint64_t prot) {
     if (addr + (npages << PAGE_SHIFT) - 1 > USER_VIRT_LIMIT) return -(int64_t)ENOMEM;
 
     for (uint64_t i = 0; i < npages; i++)                                                          
-        if (!sc_user_page_present(addr + (i << PAGE_SHIFT), NULL)) return -(int64_t)ENOMEM;
+        if (!sc_user_page_valid(addr + (i << PAGE_SHIFT))) return -(int64_t)ENOMEM;
 
     const uint64_t PTE_US  = 1ULL << 2;                            
     const uint64_t PTE_WR  = 1ULL << 1;
@@ -1684,6 +1761,10 @@ static int64_t sc_mprotect(uint64_t addr, uint64_t length, uint64_t prot) {
         uint64_t va = addr + (i << PAGE_SHIFT);
         uint64_t *pte = sc_find_pte(va);
         uint64_t e = *pte;
+        if (!(e & PTE_P)) {                     /* reservation: only rewrite the stored protection */
+            vmm_user_reserve_page(va, (prot & PROT_WRITE) != 0, (prot & PROT_EXEC) != 0, prot != PROT_NONE);
+            continue;
+        }
         if (prot == PROT_NONE) e &= ~PTE_US;                                                           
         else                   e |=  PTE_US;
         if (e & PTE_CW) {
@@ -1696,7 +1777,7 @@ static int64_t sc_mprotect(uint64_t addr, uint64_t length, uint64_t prot) {
         *pte = e;
         __asm__ volatile ("invlpg (%0)" :: "r"(va) : "memory");
     }
-    for (int i = 0; i < SC_VMA_MAX; i++) {                                                            
+    for (uint32_t i = 0; i < g_vma_cap; i++) {
         sc_vma_t *v = &g_vma[i];
         if (v->used && addr <= v->va && addr + (npages << PAGE_SHIFT) >= v->va + (v->npages << PAGE_SHIFT)) {
             v->rw = (prot & PROT_WRITE) != 0; v->exec = (prot & PROT_EXEC) != 0;
@@ -1954,7 +2035,8 @@ static int64_t sc_get_framebuffer(uint64_t fb_ptr) {
 
 
 
-        uint64_t back_pa = vmm_virt_to_phys((uint64_t)(uintptr_t)back);
+        uint64_t back_va   = (uint64_t)(uintptr_t)back;
+        uint64_t back_pa   = vmm_virt_to_phys(back_va);
         if (back_pa == (uint64_t)-1) {
             DBG_MSG("SC", "sys_get_framebuffer: vmm_virt_to_phys(back) failed - back buffer not mapped?!");
             return -(int64_t)ENOMEM;
@@ -1969,13 +2051,21 @@ static int64_t sc_get_framebuffer(uint64_t fb_ptr) {
             if (sb > fb_bytes) fb_bytes = sb;
         }
 
-        uint64_t page_base = ROUND_DOWN(back_pa, PAGE_SIZE);
-        uint64_t page_off  = back_pa - page_base;
+        /* The kernel heap is only VIRTUALLY contiguous (km_expand() takes a new run of frames each
+           time and neighbouring free blocks are merged), so a big surface can sit on scattered
+           physical pages, typically on machines with little / fragmented RAM.  Translate every page. */
+        uint64_t va_base   = ROUND_DOWN(back_va, PAGE_SIZE);
+        uint64_t page_off  = back_va - va_base;
         uint64_t npages    = (fb_bytes + page_off + PAGE_SIZE - 1) / PAGE_SIZE;
 
         for (uint64_t i = 0; i < npages; i++) {
+            uint64_t pa = vmm_virt_to_phys(va_base + (i << PAGE_SHIFT));
+            if (pa == (uint64_t)-1) {
+                DBG_MSG("SC", "sys_get_framebuffer: surface page not mapped");
+                return -(int64_t)ENOMEM;
+            }
             int r = vmm_map_user_ex(FB_USER_VA_BASE + (i << PAGE_SHIFT),
-                                    page_base + (i << PAGE_SHIFT),
+                                    ROUND_DOWN(pa, PAGE_SIZE),
                                     true  , false  , VMM_PAGE_FOREIGN);
             if (r != 0) {
                 DBG_MSG("SC", "sys_get_framebuffer: vmm_map_user failed");
@@ -2087,6 +2177,49 @@ static int64_t sc_win_move(uint64_t win_id, uint64_t x, uint64_t y) {
 
 
 
+/* ---- window compositor: private pixel buffer per window ---- */
+#define WINBUF_USER_VA_BASE    0x0000700010000000ULL      /* above the framebuffer mapping (0x7000_0000_0000 + surface) */
+#define WINBUF_USER_VA_STRIDE  0x0000000001000000ULL      /* 16 MB per window slot */
+extern int  ui_win_ub_info(int id, uint64_t *kva, uint32_t *pitch, uint32_t *cap_w, uint32_t *cap_h, uint64_t *bytes);
+extern int32_t ui_win_ub_mapped_pid(int id);
+extern void ui_win_ub_set_mapped(int id, int32_t key);
+extern void ui_win_ub_present(int id, int32_t x, int32_t y, int32_t w, int32_t h);
+
+static int64_t sc_win_get_buffer(uint64_t win_id, uint64_t out_ptr) {
+    if (!sc_win_is_mine(win_id) || win_id >= 8) return -(int64_t)EINVAL;
+    if (!syscall_validate_ptr((void *)(uintptr_t)out_ptr, sizeof(sc_win_buf_t))) return -(int64_t)EFAULT;
+    task_t *cur = sched_current();
+    if (!cur || !cur->pml4_phys) return -(int64_t)EINVAL;
+    uint64_t kva, bytes; uint32_t pitch, cw, ch;
+    if (ui_win_ub_info((int)win_id, &kva, &pitch, &cw, &ch, &bytes) != 0) return -(int64_t)ENOMEM;
+
+    uint64_t slot_va  = WINBUF_USER_VA_BASE + win_id * WINBUF_USER_VA_STRIDE;
+    uint64_t va_base  = ROUND_DOWN(kva, PAGE_SIZE);
+    uint64_t page_off = kva - va_base;
+    int32_t  key      = (int32_t)(cur->pml4_phys >> 12);          /* address space that has the buffer mapped */
+    if (ui_win_ub_mapped_pid((int)win_id) != key) {
+        uint64_t npages = (bytes + page_off + PAGE_SIZE - 1) / PAGE_SIZE;
+        if (npages * PAGE_SIZE > WINBUF_USER_VA_STRIDE) return -(int64_t)ENOMEM;
+        for (uint64_t i = 0; i < npages; i++) {             /* the heap is only virtually contiguous: translate every page */
+            uint64_t pa = vmm_virt_to_phys(va_base + (i << PAGE_SHIFT));
+            if (pa == (uint64_t)-1) return -(int64_t)ENOMEM;
+            if (vmm_map_user_ex(slot_va + (i << PAGE_SHIFT), ROUND_DOWN(pa, PAGE_SIZE), true, false, VMM_PAGE_FOREIGN) != 0)
+                return -(int64_t)ENOMEM;
+        }
+        ui_win_ub_set_mapped((int)win_id, key);
+    }
+    sc_win_buf_t *o = (sc_win_buf_t *)(uintptr_t)out_ptr;
+    o->virt_addr = slot_va + page_off;
+    o->pitch = pitch; o->cap_w = cw; o->cap_h = ch; o->reserved = 0;
+    return 0;
+}
+
+static int64_t sc_win_present(uint64_t win_id, uint64_t x, uint64_t y, uint64_t w, uint64_t h) {
+    if (!sc_win_is_mine(win_id) || win_id >= 8) return -(int64_t)EINVAL;
+    ui_win_ub_present((int)win_id, (int32_t)x, (int32_t)y, (int32_t)w, (int32_t)h);
+    return 0;
+}
+
 static int64_t sc_win_get_rect(uint64_t win_id, uint64_t rect_ptr) {
     if (!sc_win_is_mine(win_id)) return -(int64_t)EINVAL;
     if (!syscall_validate_ptr((void *)(uintptr_t)rect_ptr, sizeof(sc_win_rect_t)))
@@ -2195,6 +2328,44 @@ static int64_t sc_mount_info(uint64_t idx, uint64_t ptr) {
     return 0;
 }
 
+
+/* ---- Settings app: resolution list and desktop themes ---- */
+extern int fb_mode_at(int idx, uint32_t *w, uint32_t *h);
+extern int fb_theme_count(void);
+extern int fb_theme_current(void);
+extern int fb_theme_info(int idx, char *name, size_t n, uint32_t *taskbar, uint32_t *title, uint32_t *popup, uint32_t *text);
+extern int fb_theme_set(int idx);
+
+static int64_t sc_display_mode_at(uint64_t idx, uint64_t out_ptr) {
+    if (!syscall_validate_ptr((void *)(uintptr_t)out_ptr, 2 * sizeof(uint32_t))) return -(int64_t)EFAULT;
+    if (idx > 4096u) return -(int64_t)ENOENT;
+    uint32_t w = 0, h = 0;
+    if (fb_mode_at((int)idx, &w, &h) != 0) return -(int64_t)ENOENT;
+    uint32_t *o = (uint32_t *)(uintptr_t)out_ptr;
+    o[0] = w; o[1] = h;
+    return 0;
+}
+
+static int64_t sc_theme_get(uint64_t ptr) {
+    if (!syscall_validate_ptr((void *)(uintptr_t)ptr, sizeof(sc_theme_info_t))) return -(int64_t)EFAULT;
+    sc_theme_info_t *o = (sc_theme_info_t *)(uintptr_t)ptr;
+    uint8_t *z = (uint8_t *)o;
+    for (size_t i = 0; i < sizeof(*o); i++) z[i] = 0;
+    int n = fb_theme_count();
+    if (n > 8) n = 8;
+    o->count = (uint32_t)(n > 0 ? n : 0);
+    int cur = fb_theme_current();
+    o->current = (uint32_t)(cur > 0 ? cur : 0);
+    for (int i = 0; i < n; i++)
+        (void)fb_theme_info(i, o->t[i].name, sizeof(o->t[i].name),
+                            &o->t[i].taskbar_bg, &o->t[i].titlebar_bg, &o->t[i].popup_bg, &o->t[i].text);
+    return 0;
+}
+
+static int64_t sc_theme_set(uint64_t idx) {
+    if (idx > 64u) return -(int64_t)EINVAL;
+    return fb_theme_set((int)idx) == 0 ? 0 : -(int64_t)EINVAL;
+}
 
 /* ---- file manager: run a program / put its icon on the desktop ---- */
 extern int ui_desktop_add_shortcut(const char *elf, const char *title);
@@ -2380,7 +2551,7 @@ static inline uint64_t sc_rdtsc(void) {
 static uint64_t sc_mono_ns(void) {
     uint64_t per_ms = usb_tsc_per_ms();
     if (per_ms == 0) per_ms = 3000000ULL;
-    uint64_t d   = sc_rdtsc() - g_tsc_boot;
+    uint64_t d   = sc_rdtsc() + (uint64_t)sched_cpu_tsc_offset() - g_tsc_boot;     /* boot CPU's time, whichever CPU we run on */
     uint64_t ms  = d / per_ms;
     uint64_t rem = d % per_ms;                        
     return ms * 1000000ULL + (rem * 1000000ULL) / per_ms;
@@ -2785,7 +2956,7 @@ static int64_t sc_mincore(uint64_t addr, uint64_t length, uint64_t vec_ptr) {
     for (uint64_t i = 0; i < npages; i++) {
         bool p = sc_user_page_present(addr + (i << PAGE_SHIFT), NULL);
         vec[i] = p ? 1 : 0;
-        if (!p) hole = true;
+        if (!p && !vmm_page_is_reserved(addr + (i << PAGE_SHIFT))) hole = true;
     }
     return hole ? -(int64_t)ENOMEM : 0;
 }
@@ -2811,7 +2982,7 @@ static int64_t sc_madvise(uint64_t addr, uint64_t length, uint64_t advice) {
 
     uint64_t npages = ROUND_UP(length, PAGE_SIZE) >> PAGE_SHIFT;
     for (uint64_t i = 0; i < npages; i++)
-        if (!sc_user_page_present(addr + (i << PAGE_SHIFT), NULL)) return -(int64_t)ENOMEM;
+        if (!sc_user_page_valid(addr + (i << PAGE_SHIFT))) return -(int64_t)ENOMEM;
 
     if ((int)advice == MADV_DONTNEED) {
         for (uint64_t i = 0; i < npages; i++) {
@@ -2847,7 +3018,7 @@ static int64_t sc_mremap(uint64_t old_addr, uint64_t old_size, uint64_t new_size
     sc_vma_t *v = sc_vma_containing(old_addr);
     if (!v || v->va != old_addr) return -(int64_t)EFAULT;             
     if (v->npages != old_np)     return -(int64_t)EINVAL;
-    if (!sc_user_page_present(old_addr, NULL)) return -(int64_t)EFAULT;
+    if (!sc_user_page_valid(old_addr)) return -(int64_t)EFAULT;
 
     if (new_np == old_np) return (int64_t)old_addr;
 
@@ -2860,31 +3031,14 @@ static int64_t sc_mremap(uint64_t old_addr, uint64_t old_size, uint64_t new_size
 
     if (!(flags & MREMAP_MAYMOVE)) return -(int64_t)ENOMEM;            
 
-    uint64_t new_pa = pmm_alloc_frames((size_t)new_np, 1);
-    if (new_pa == (uint64_t)-1) return -(int64_t)ENOMEM;
-    uint8_t *kn = (uint8_t *)(uintptr_t)(new_pa + DIRECT_MAP_OFFSET);
-    memset(kn, 0, (size_t)(new_np << PAGE_SHIFT));
-    for (uint64_t i = 0; i < old_np; i++) {                                                                 
-        uint64_t opa;
-        if (sc_user_page_present(old_addr + (i << PAGE_SHIFT), &opa))
-            memcpy(kn + (i << PAGE_SHIFT), (const void *)(uintptr_t)(opa + DIRECT_MAP_OFFSET), PAGE_SIZE);
-    }
-
     uint64_t new_va = mmap_bump_alloc(new_np << PAGE_SHIFT);
-    if (new_va == (uint64_t)-1) { pmm_free_frames(new_pa, (size_t)new_np); return -(int64_t)ENOMEM; }
-
-    for (uint64_t i = 0; i < new_np; i++) {
-        int r = vmm_map_user(new_va + (i << PAGE_SHIFT), new_pa + (i << PAGE_SHIFT), v->rw, v->exec);
-        if (r != 0) {
-            for (uint64_t j = 0; j < i; j++) sc_user_unmap_page(new_va + (j << PAGE_SHIFT));
-            pmm_free_frames(new_pa, (size_t)new_np);
-            return -(int64_t)ENOMEM;
-        }
-    }
+    if (new_va == (uint64_t)-1) return -(int64_t)ENOMEM;
+    /* reserve the whole new range (creates the page tables), then move old entries over it: no copying */
+    if (sc_reserve_range(new_va, new_np, v->rw, v->exec, true) != 0) return -(int64_t)ENOMEM;
     for (uint64_t i = 0; i < old_np; i++)
-        vmm_user_release_page(old_addr + (i << PAGE_SHIFT));
+        vmm_user_move_page(old_addr + (i << PAGE_SHIFT), new_va + (i << PAGE_SHIFT));
 
-    v->va = new_va; v->pa = new_pa; v->npages = new_np;
+    v->va = new_va; v->npages = new_np;
     return (int64_t)new_va;
 }
 
@@ -3147,8 +3301,16 @@ static int64_t sc_klog_read(uint64_t pos_ptr, uint64_t buf_ptr, uint64_t size) {
 
  
 
+/* The per-syscall trace line costs hundreds of microseconds (debug port) and, under the big kernel lock, stalls every
+   other CPU: it is OFF by default; the SysLogs app has a button for it (SYS_TRACE_CTL). */
+static volatile int g_sc_trace = 0;
+static int64_t sc_trace_ctl(uint64_t cmd, uint64_t val) {
+    if (cmd == 1) g_sc_trace = val ? 1 : 0;
+    return g_sc_trace;
+}
+
 static inline bool sc_is_noisy(uint64_t nr) {
-    return nr == SYS_KLOG_READ   || nr == SYS_INPUT_POLL || nr == SYS_KBD_READ_CHAR ||
+    return nr == SYS_TRACE_CTL || nr == SYS_KLOG_READ   || nr == SYS_INPUT_POLL || nr == SYS_KBD_READ_CHAR ||
            nr == SYS_WIN_GET_RECT|| nr == SYS_SCHED_YIELD|| nr == SYS_NANOSLEEP ||
            nr == SYS_CLOCK_GETTIME || nr == SYS_GETTIMEOFDAY || nr == SYS_GET_FRAMEBUFFER ||
            nr == SYS_TIME || nr == SYS_TIMES || nr == SYS_CLOCK_GETRES || nr == SYS_CLOCK_NANOSLEEP;
@@ -3361,7 +3523,9 @@ static sc_fwait_t g_fwait[SC_FUTEX_SLOTS];
 
 static bool sc_futex_key(uint64_t uaddr, uint64_t *key) {
     uint64_t pa;
-    if (!sc_user_page_present(uaddr, &pa)) return false;
+    if (!sc_user_page_present(uaddr, &pa)) {
+        if (vmm_demand_fault(uaddr) != 1 || !sc_user_page_present(uaddr, &pa)) return false;
+    }
     *key = pa + (uaddr & (PAGE_SIZE - 1));
     return true;
 }
@@ -4317,7 +4481,7 @@ static int64_t sc_dispatch_inner(uint64_t nr,
                          uint64_t a1, uint64_t a2, uint64_t a3,
                          uint64_t a4, uint64_t a5, uint64_t a6) {
     if (nr != SYS_EXIT) sc_check_exit_request();
-    if (!sc_is_noisy(nr)) DBG_VAL("SC", "syscall nr", nr);
+    if (g_sc_trace && !sc_is_noisy(nr)) DBG_VAL("SC", "syscall nr", nr);
 
      
 
@@ -4502,16 +4666,22 @@ static int64_t sc_dispatch_inner(uint64_t nr,
     case SYS_WIN_CLOSE:       return sc_win_close(a1);
     case SYS_WIN_MOVE:        return sc_win_move(a1, a2, a3);
     case SYS_WIN_GET_RECT:    return sc_win_get_rect(a1, a2);
+    case SYS_WIN_GET_BUFFER:  return sc_win_get_buffer(a1, a2);
+    case SYS_WIN_PRESENT:     return sc_win_present(a1, a2, a3, a4, a5);
     case SYS_INPUT_POLL:      return sc_input_poll(a1);
     case SYS_DISPLAY_GET:     return sc_display_get(a1);
     case SYS_DISPLAY_SET:     return sc_display_set(a1);
     case SYS_DISPLAY_WAIT:    return sc_display_wait(a1, a2);
+    case SYS_DISPLAY_MODE_AT: return sc_display_mode_at(a1, a2);
+    case SYS_THEME_GET:       return sc_theme_get(a1);
+    case SYS_THEME_SET:       return sc_theme_set(a1);
     case SYS_MOUNT_INFO:      return sc_mount_info(a1, a2);
     case SYS_IMAGE_LOAD:      return sc_image_load(a1, a2);
     case SYS_LAUNCH_ELF:      return sc_launch_elf(a1);
     case SYS_DESKTOP_SHORTCUT: return sc_desktop_shortcut(a1, a2);
     case SYS_KBD_READ_CHAR:   return sc_kbd_read_char(a1);
     case SYS_KLOG_READ:       return sc_klog_read(a1, a2, a3);
+    case SYS_TRACE_CTL:       return sc_trace_ctl(a1, a2);
     case SYS_NET_SOCKET:      return sc_net_socket(a1);
     case SYS_NET_CONNECT:     return sc_net_connect(a1, a2, a3, a4);
     case SYS_NET_SEND:        return sc_net_send(a1, a2, a3, a4);
@@ -4569,7 +4739,7 @@ static bool sc_needs_proc_lock(uint64_t nr) {
     }
 }
 
-int64_t syscall_dispatch(uint64_t nr,
+static int64_t syscall_dispatch_nobkl(uint64_t nr,
                          uint64_t a1, uint64_t a2, uint64_t a3,
                          uint64_t a4, uint64_t a5, uint64_t a6) {
     if (!sc_needs_proc_lock(nr))
@@ -4588,5 +4758,38 @@ int64_t syscall_dispatch(uint64_t nr,
     }
     int64_t r = sc_dispatch_inner(nr, a1, a2, a3, a4, a5, a6);
     if (L->vm_owner == me) L->vm_owner = 0;
+    return r;
+}
+
+/* Syscalls that touch no shared kernel state (the current task's own fields, the clock, a sleep loop) run
+   without the big kernel lock: timekeeping and sleeping threads do not serialize the other CPUs.
+   Everything else - files, processes, memory, windows - still runs under the lock. */
+static inline bool sc_bkl_free(uint64_t nr, uint64_t a1) {
+    switch (nr) {
+    case SYS_GETTID: case SYS_SCHED_YIELD: case SYS_NANOSLEEP: case SYS_CLOCK_NANOSLEEP: case SYS_UNAME:
+        return true;
+    case SYS_CLOCK_GETTIME:                           /* the first REALTIME read talks to the RTC (I/O ports): keep it serialized */
+        return (int)a1 != SC_CLOCK_REALTIME || g_rt_valid;
+    case SYS_GETTIMEOFDAY:
+        return g_rt_valid;
+    default:
+        return false;
+    }
+}
+
+/* SMP: all kernel code runs under the big kernel lock (no-op on a uniprocessor).  The lock is dropped
+   by sched_yield()/sched_sleep_ns() while a syscall waits, so blocking calls do not stop other CPUs. */
+int64_t syscall_dispatch(uint64_t nr,
+                         uint64_t a1, uint64_t a2, uint64_t a3,
+                         uint64_t a4, uint64_t a5, uint64_t a6) {
+    if (sc_bkl_free(nr, a1)) {
+        int64_t fr = syscall_dispatch_nobkl(nr, a1, a2, a3, a4, a5, a6);
+        if (sc_cur()->oom_doomed) { bkl_lock(); sc_exit_group(128 + 9); }
+        return fr;
+    }
+    bkl_lock();
+    int64_t r = syscall_dispatch_nobkl(nr, a1, a2, a3, a4, a5, a6);
+    if (sc_cur()->oom_doomed) sc_exit_group(128 + 9);
+    bkl_unlock();
     return r;
 }

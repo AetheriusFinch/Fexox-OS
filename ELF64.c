@@ -13,6 +13,7 @@ extern "C" {
 #include "ELF64.h"
 #include "VFS.h"
 #include "Scheduler.h"
+#include "SMP.h"
 #include "debug_out.h"
 
  
@@ -407,6 +408,7 @@ int elf64_load_ex(const char *path, const char *const *argv, const char *const *
 
 
 
+    DBG_MSG("ELF", "diag: vfs_open...");
     int fd = vfs_open(path, O_RDONLY);
     if (fd < 0 && path[0] != '/') {
         char abspath[256];
@@ -423,6 +425,7 @@ int elf64_load_ex(const char *path, const char *const *argv, const char *const *
     }
 
      
+    DBG_MSG("ELF", "diag: vfs_open ok, reading header...");
     Elf64_Ehdr ehdr;
     int64_t nr = vfs_read(fd, &ehdr, sizeof(Elf64_Ehdr));
     if (nr != (int64_t)sizeof(Elf64_Ehdr)) {
@@ -643,6 +646,9 @@ static void user_entry_trampoline(void *arg) {
 
      
     kfree(sa);
+
+    /* SMP: kernel code runs under the big kernel lock (taken in task_wrapper); user mode must not own it */
+    bkl_release_all();
 
      
     __asm__ volatile (

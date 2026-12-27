@@ -261,8 +261,6 @@ static __attribute__((unused)) int fat_write_sector(fat32_priv_t *fat, uint32_t 
  
 static int fat_read_cluster(fat32_priv_t *fat, uint32_t cluster, void *buf) {
     uint64_t lba = cluster_to_lba(fat, cluster);
-    DBG_VAL("FAT", "read_cluster cluster", (uint64_t)cluster);
-    DBG_VAL("FAT", "read_cluster lba",     lba);
     int _r = blkdev_read(fat->dev, lba, fat->sectors_per_cluster32, buf);
     if (_r != VFS_OK) DBG_VAL("FAT", "read_cluster FAILED", (uint64_t)(int64_t)_r);
     return _r;

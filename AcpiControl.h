@@ -20,4 +20,6 @@ int acpi_reset(void);
 
 void cpu_triple_fault_reset(void);
 
+int acpi_get_cpu_apic_ids(uint8_t *ids, int max);   /* CPU list from the MADT, 0 = none */
+
 #endif  
